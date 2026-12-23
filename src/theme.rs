@@ -97,32 +97,59 @@ pub fn is_dark_mode() -> bool {
     status == 0 && data == 0
 }
 
-pub fn settings_bg() -> COLORREF {
-    rgb(250, 250, 250)
+#[derive(Clone, Copy)]
+pub struct SettingsPalette {
+    pub bg: COLORREF,
+    pub card: COLORREF,
+    pub control_bg: COLORREF,
+    pub control_hover: COLORREF,
+    pub control_pressed: COLORREF,
+    pub border: COLORREF,
+    pub text: COLORREF,
+    pub muted: COLORREF,
+    pub track: COLORREF,
+    pub accent: COLORREF,
+    pub accent_hover: COLORREF,
+    pub accent_text: COLORREF,
+    pub danger: COLORREF,
 }
 
-pub fn settings_card() -> COLORREF {
-    rgb(255, 255, 255)
-}
-
-pub fn settings_border() -> COLORREF {
-    rgb(222, 222, 222)
-}
-
-pub fn settings_text() -> COLORREF {
-    rgb(28, 28, 28)
-}
-
-pub fn settings_muted() -> COLORREF {
-    rgb(96, 96, 96)
-}
-
-pub fn settings_accent() -> COLORREF {
-    rgb(206, 132, 0)
-}
-
-pub fn settings_danger() -> COLORREF {
-    rgb(190, 40, 28)
+impl SettingsPalette {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                bg: rgb(24, 24, 24),
+                card: rgb(34, 34, 34),
+                control_bg: rgb(46, 46, 46),
+                control_hover: rgb(58, 58, 58),
+                control_pressed: rgb(38, 38, 38),
+                border: rgb(62, 62, 62),
+                text: rgb(245, 245, 245),
+                muted: rgb(164, 164, 164),
+                track: rgb(74, 74, 74),
+                accent: rgb(255, 200, 61),
+                accent_hover: rgb(255, 212, 102),
+                accent_text: rgb(24, 24, 24),
+                danger: rgb(255, 128, 128),
+            }
+        } else {
+            Self {
+                bg: rgb(246, 246, 246),
+                card: rgb(255, 255, 255),
+                control_bg: rgb(242, 242, 242),
+                control_hover: rgb(232, 232, 232),
+                control_pressed: rgb(220, 220, 220),
+                border: rgb(218, 218, 218),
+                text: rgb(26, 26, 26),
+                muted: rgb(96, 96, 96),
+                track: rgb(211, 211, 211),
+                accent: rgb(224, 150, 0),
+                accent_hover: rgb(236, 164, 16),
+                accent_text: rgb(255, 255, 255),
+                danger: rgb(192, 40, 28),
+            }
+        }
+    }
 }
 
 pub fn create_font(face: &str, px: i32, weight: u32) -> HFONT {
@@ -162,12 +189,7 @@ pub fn fill_rect(hdc: HDC, r: RECT, color: COLORREF) {
         if brush.is_null() {
             return;
         }
-        let old = SelectObject(hdc, brush as HGDIOBJ);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        // PatBlt is not imported; Rectangle with a null pen fills exactly.
-        windows_sys::Win32::Graphics::Gdi::Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old);
+        windows_sys::Win32::Graphics::Gdi::FillRect(hdc, &r, brush);
         DeleteObject(brush);
     }
 }
@@ -229,6 +251,59 @@ pub fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: COLORREF) 
         SelectObject(hdc, old_pen);
         DeleteObject(pen);
     }
+}
+
+pub fn draw_checkmark(hdc: HDC, r: RECT, color: COLORREF, thickness: i32) {
+    let w = (r.right - r.left).max(1);
+    let h = (r.bottom - r.top).max(1);
+    let x1 = r.left + (w * 24) / 100;
+    let y1 = r.top + (h * 52) / 100;
+    let x2 = r.left + (w * 43) / 100;
+    let y2 = r.top + (h * 72) / 100;
+    let x3 = r.left + (w * 77) / 100;
+    let y3 = r.top + (h * 30) / 100;
+    unsafe {
+        let pen = CreatePen(PS_SOLID, thickness.max(1), color);
+        if pen.is_null() {
+            return;
+        }
+        let old_pen = SelectObject(hdc, pen as HGDIOBJ);
+        MoveToEx(hdc, x1, y1, null_mut::<POINT>());
+        LineTo(hdc, x2, y2);
+        LineTo(hdc, x3, y3);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+}
+
+pub fn draw_toggle_switch(
+    hdc: HDC,
+    r: RECT,
+    on: bool,
+    hovered: bool,
+    accent: COLORREF,
+    track: COLORREF,
+    border: COLORREF,
+    thumb_on: COLORREF,
+    thumb_off: COLORREF,
+) {
+    let h = (r.bottom - r.top).max(2);
+    let radius = h / 2;
+    if on {
+        fill_round_rect(hdc, r, radius, accent);
+    } else {
+        fill_round_rect(hdc, r, radius, track);
+        stroke_round_rect(hdc, r, radius, if hovered { accent } else { border }, 1);
+    }
+    let pad = (h / 5).max(3);
+    let thumb_r = ((h - pad * 2) / 2).max(2);
+    let cy = (r.top + r.bottom) / 2;
+    let cx = if on {
+        r.right - pad - thumb_r
+    } else {
+        r.left + pad + thumb_r
+    };
+    fill_circle(hdc, cx, cy, thumb_r, if on { thumb_on } else { thumb_off });
 }
 
 pub fn draw_text(

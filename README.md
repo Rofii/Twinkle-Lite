@@ -4,7 +4,7 @@ A tiny native Windows tray app for DDC/CI monitor brightness and contrast, built
 as a low-memory replacement for Twinkle Tray. One Rust/raw-Win32 process with no
 web view, no GUI toolkit and no idle polling.
 
-- Release binary: `target/release/twinkle-lite.exe` (about 375 KB)
+- Release binary: `target/release/twinkle-lite.exe` (about 388 KB)
 - Verified idle memory: **0.29 MB working set / 2.73 MB private** (one process;
   3.98 MB working set / 3.02 MB private while night mode is active)
 - Verified against original Twinkle Tray: **360.28 MB working set / 308.95 MB private**
@@ -12,35 +12,41 @@ web view, no GUI toolkit and no idle polling.
   and **99% less private memory**
 - Zero idle CPU over a 30-second soak (CPU time delta 0.000 s, both idle and
   with night mode active)
-- `cargo test`: 28/28 pass; release build has 0 warnings
+- `cargo test`: 29/29 pass; release build has 0 warnings
 
 ## Features
 
 - System tray icon. Left click toggles the panel; right click opens a native menu
-  (`Brightness controls`, `Settings...`, `Turn off displays`, `Refresh displays`,
-  `Start with Windows`, `Exit`).
+  (`Brightness controls`, `Settings...`, `Night mode`, `Turn off displays`,
+  `Refresh displays`, `Start with Windows`, `Exit`).
 - Custom-drawn panel with `Brightness` and `Contrast` tabs, an `All displays`
-  slider, and one slider per detected DDC/CI display. Click or drag a slider.
-  Refresh rescans displays. `Esc` or clicking outside closes the panel.
+  slider, one slider per detected DDC/CI display, and an always-visible
+  `Night mode` section with an On/Off toggle switch and live Kelvin slider
+  (`2500–6250 K` in `250 K` steps). Click or drag any slider. Refresh rescans
+  displays. `Esc` or clicking outside closes the panel.
 - Global hotkeys, default `Ctrl+Alt+Up` (brighten) and `Ctrl+Alt+Down` (dim), with
   a short on-screen level overlay, plus an optional `Turn off shortcut` (unassigned
   by default) that puts all displays to sleep via Windows `SC_MONITORPOWER`. Step
   size is configurable from 1 to 25.
 - Manual desktop-wide **Night mode** warmth filter (`2500–6500 K` in `250 K` steps)
   using the Windows Magnification API color matrix, loaded on demand and released
-  when off. Starts off on every launch. Three optional shortcuts (`Warmer`,
-  `Cooler`, `Toggle night mode`, all unassigned by default) plus a Settings status
-  line and `Turn off night mode` button.
-- Native Settings window: step trackbar, hotkey rebinding for all six actions
-  (Esc cancels, Delete/Backspace clears), night mode status and off button,
-  restore-brightness checkbox, overlay checkbox, Start with Windows checkbox,
-  Reset defaults, Close. Hotkey conflicts, invalid bindings, and night mode errors
-  are shown in red without crashing.
+  when off. Starts off on every launch. Controlled from the flyout panel (On/Off
+  toggle switch + live Kelvin slider), the tray menu, Settings (On/Off button +
+  Color temperature slider), and three optional shortcuts (`Warmer`, `Cooler`,
+  `Toggle night mode`, all unassigned by default).
+- Dark/light-themed Settings window following Windows `AppsUseLightTheme`
+  (including dark titlebar, custom-drawn sliders, checkboxes, buttons, and
+  hotkey boxes): brightness step slider, night mode On/Off button and color
+  temperature slider, hotkey rebinding for all six actions (Esc cancels,
+  Delete/Backspace clears), restore-brightness checkbox, overlay checkbox, Start
+  with Windows checkbox, Reset defaults, Close. Hotkey conflicts, invalid
+  bindings, and night mode errors are shown in red without crashing.
 - Saved brightness per stable display ID. Restores on launch/reconnect when
   enabled.
 - Twinkle Tray-style command-line interface, forwarded to the running single
   instance.
-- Light/dark palette follows Windows `AppsUseLightTheme` for the panel.
+- Light/dark palette follows Windows `AppsUseLightTheme` across both the panel
+  and Settings.
 
 ## Build
 
@@ -67,9 +73,14 @@ opening windows. `--Show` opens the brightness panel; `--Settings` opens Setting
 Night mode gives all connected displays one manual warmth control with no
 schedules, location access, ambient sensing, or background polling.
 
-1. Open **Settings...** from the tray menu (or run `twinkle-lite.exe --Settings`).
-2. Assign shortcuts under **Night mode** (all three start unassigned so upgrades
-   never claim existing key combinations). Suggested bindings:
+1. Click the tray icon to open the panel and toggle **Night mode** on/off or
+   drag its **Kelvin slider** (`2500–6250 K` in `250 K` steps; dragging the
+   panel slider activates night mode live). You can also toggle it from the
+   tray right-click menu or in **Settings...** (`Turn on night mode` /
+   `Turn off night mode` and the **Color temperature** slider).
+2. Optionally open **Settings...** (or run `twinkle-lite.exe --Settings`) to
+   assign global shortcuts under **Night mode** (all three start unassigned so
+   upgrades never claim existing key combinations). Suggested bindings:
    - **Warmer shortcut**: `Ctrl+Alt+Left` — lowers the target by 250 K (from Off,
      starts at `6250 K`; clamps at `2500 K`).
    - **Cooler shortcut**: `Ctrl+Alt+Right` — raises the target by 250 K (at
@@ -194,11 +205,12 @@ set back to idle baseline.
 
 ### Functional checks
 
-- `cargo test`: 28/28 pass (hotkey parse/format, bare-navigation-key rejection,
+- `cargo test`: 29/29 pass (hotkey parse/format, bare-navigation-key rejection,
   INI round-trip/tolerance/old-INI compatibility, percentage scaling, CLI
   parser/errors and `--Offset` bounds, night mode Kelvin bounds/rounding,
-  monotonicity/matrix invariants, zero-drift cycles, fake-backend conflict,
-  takeover, external clear, failed write, and retryable restore tests).
+  monotonicity/matrix invariants, zero-drift cycles, direct `set_kelvin`
+  activation/ownership, fake-backend conflict, takeover, external clear, failed
+  write, and retryable restore tests).
 - Night mode on live Windows 11 desktop (standard-user x64, 3 LG UltraGear
   displays):
   - Verified `MagInitialize`, `MagGetFullscreenColorEffect`,

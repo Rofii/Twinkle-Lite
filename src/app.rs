@@ -33,7 +33,8 @@ use crate::config::{autostart, HotkeyAction, Settings};
 use crate::flyout;
 use crate::monitor::MonitorInfo;
 use crate::night_mode::{
-    format_overlay_active, ActionOutcome, NightModeController, OVERLAY_OFF_TEXT,
+    format_overlay_active, normalize_saved_kelvin, ActionOutcome, NightModeController,
+    OVERLAY_OFF_TEXT,
 };
 use crate::overlay;
 use crate::settings_ui;
@@ -85,6 +86,7 @@ const IDM_REFRESH: usize = 102;
 const IDM_AUTOSTART: usize = 103;
 const IDM_EXIT: usize = 104;
 const IDM_MONITORS_OFF: usize = 105;
+const IDM_NIGHT_MODE: usize = 106;
 
 const TRAY_ICON_ID: u32 = 1;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -372,6 +374,7 @@ impl App {
             return;
         }
         let auto_checked = autostart::is_enabled();
+        let night_checked = self.night_mode.is_active();
         let add = |flags: u32, id: usize, text: &str| {
             let w = wide(text);
             unsafe {
@@ -381,6 +384,11 @@ impl App {
         add(MF_STRING, IDM_SHOW, "Brightness controls");
         add(MF_STRING, IDM_SETTINGS, "Settings...");
         add(MF_SEPARATOR, 0, "");
+        add(
+            MF_STRING | if night_checked { MF_CHECKED } else { 0 },
+            IDM_NIGHT_MODE,
+            "Night mode",
+        );
         add(MF_STRING, IDM_MONITORS_OFF, "Turn off displays");
         add(MF_STRING, IDM_REFRESH, "Refresh displays");
         add(
@@ -418,6 +426,7 @@ impl App {
         match command {
             IDM_SHOW => self.open_flyout(),
             IDM_SETTINGS => self.open_settings(),
+            IDM_NIGHT_MODE => self.toggle_night_mode(false),
             IDM_MONITORS_OFF => self.schedule_monitors_off(false),
             IDM_REFRESH => self.request_scan(false),
             IDM_AUTOSTART => {
@@ -615,9 +624,33 @@ impl App {
 
     // ---------- Night mode ----------
 
+    pub fn toggle_night_mode(&mut self, from_hotkey: bool) {
+        let outcome = self.night_mode.toggle(self.config.night_mode_kelvin);
+        self.apply_night_mode_outcome(outcome, from_hotkey);
+    }
+
     pub fn turn_off_night_mode(&mut self, from_hotkey: bool) {
         let outcome = self.night_mode.turn_off();
         self.apply_night_mode_outcome(outcome, from_hotkey);
+    }
+
+    pub fn set_night_mode_kelvin(&mut self, kelvin: u16, activate_if_off: bool) {
+        let target = normalize_saved_kelvin(kelvin);
+        if self.night_mode.is_active() || activate_if_off {
+            let outcome = self.night_mode.set_kelvin(target);
+            self.apply_night_mode_outcome(outcome, false);
+            return;
+        }
+        if self.config.night_mode_kelvin != target {
+            self.config.night_mode_kelvin = target;
+            self.schedule_save();
+        }
+        if self.settings.is_some() {
+            settings_ui::sync_controls(self);
+        }
+        if self.flyout.is_some() {
+            flyout::on_night_mode_changed(self);
+        }
     }
 
     fn trigger_night_mode_hotkey(&mut self, action: HotkeyAction) {
@@ -644,6 +677,9 @@ impl App {
                 if self.settings.is_some() {
                     settings_ui::sync_controls(self);
                 }
+                if self.flyout.is_some() {
+                    flyout::on_night_mode_changed(self);
+                }
                 if from_hotkey && self.config.show_overlay {
                     overlay::show_text(self, &format_overlay_active(kelvin), None, true);
                 }
@@ -651,6 +687,9 @@ impl App {
             ActionOutcome::Off => {
                 if self.settings.is_some() {
                     settings_ui::sync_controls(self);
+                }
+                if self.flyout.is_some() {
+                    flyout::on_night_mode_changed(self);
                 }
                 self.trim_working_set_soon();
                 if from_hotkey && self.config.show_overlay {
@@ -660,6 +699,9 @@ impl App {
             ActionOutcome::Error(error) => {
                 if self.settings.is_some() {
                     settings_ui::sync_controls(self);
+                }
+                if self.flyout.is_some() {
+                    flyout::on_night_mode_changed(self);
                 }
                 if !self.night_mode.is_active() {
                     self.trim_working_set_soon();
@@ -675,6 +717,9 @@ impl App {
         if self.night_mode.recheck_ownership() {
             if self.settings.is_some() {
                 settings_ui::sync_controls(self);
+            }
+            if self.flyout.is_some() {
+                flyout::on_night_mode_changed(self);
             }
             self.trim_working_set_soon();
         }
@@ -1132,6 +1177,9 @@ impl App {
         self.dark = is_dark_mode();
         if self.flyout.is_some() {
             flyout::on_theme_changed(self);
+        }
+        if self.settings.is_some() {
+            settings_ui::on_theme_changed(self);
         }
     }
 

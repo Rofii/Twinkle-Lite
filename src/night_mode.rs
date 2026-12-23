@@ -310,8 +310,7 @@ impl<B: ColorBackend> NightModeController<B> {
         }
     }
 
-    #[cfg(test)]
-    fn active_kelvin(&self) -> Option<u16> {
+    pub fn active_kelvin(&self) -> Option<u16> {
         self.active_kelvin
     }
 
@@ -455,6 +454,37 @@ impl<B: ColorBackend> NightModeController<B> {
         }
         let target = normalize_saved_kelvin(saved_kelvin);
         self.start_warm(target, target != saved_kelvin)
+    }
+
+    /// Directly apply a warm color temperature (`2500–6250 K` in `250 K` steps).
+    /// Activates night mode if it is currently off.
+    pub fn set_kelvin(&mut self, kelvin: u16) -> ActionOutcome {
+        let target = normalize_saved_kelvin(kelvin);
+        if self.baseline.is_none() {
+            return self.start_warm(target, true);
+        }
+        match self.check_ownership() {
+            Ownership::Owned => {
+                if self.active_kelvin == Some(target) && self.restore_error.is_none() {
+                    self.last_error = None;
+                    return ActionOutcome::NoOp;
+                }
+                self.apply_warm_owned(target, true)
+            }
+            Ownership::ClearedExternally => {
+                self.release();
+                self.start_warm(target, true)
+            }
+            Ownership::TakenOver => {
+                self.release();
+                self.last_error = Some(CONFLICT_TAKEN_OVER.into());
+                ActionOutcome::Error(CONFLICT_TAKEN_OVER.into())
+            }
+            Ownership::ReadFailed(error) => {
+                self.last_error = Some(error.clone());
+                ActionOutcome::Error(error)
+            }
+        }
     }
 
     /// Turn off night mode, restoring baseline only if ownership is confirmed.
@@ -1067,5 +1097,54 @@ mod tests {
         assert!(!ctrl.has_restore_error());
         assert!(!ctrl.backend.initialized);
         assert_eq!(ctrl.backend.current, IDENTITY_MATRIX);
+    }
+
+    #[test]
+    fn set_kelvin_activates_updates_and_respects_ownership() {
+        let mut ctrl = NightModeController::new(FakeBackend::new());
+
+        // Setting a Kelvin from Off activates night mode at the normalized target.
+        assert_eq!(
+            ctrl.set_kelvin(3400),
+            ActionOutcome::Active {
+                kelvin: 3500,
+                save_kelvin: true
+            }
+        );
+        assert_eq!(ctrl.active_kelvin(), Some(3500));
+        assert_eq!(
+            ctrl.backend.current,
+            matrix_from_baseline(&IDENTITY_MATRIX, 3500)
+        );
+
+        // Setting the same bucket again is a NoOp (no extra backend write).
+        let writes_before = ctrl.backend.set_count;
+        assert_eq!(ctrl.set_kelvin(3500), ActionOutcome::NoOp);
+        assert_eq!(ctrl.backend.set_count, writes_before);
+
+        // Moving to another Kelvin derives directly from baseline.
+        assert_eq!(
+            ctrl.set_kelvin(5750),
+            ActionOutcome::Active {
+                kelvin: 5750,
+                save_kelvin: true
+            }
+        );
+        assert_eq!(ctrl.active_kelvin(), Some(5750));
+        assert_eq!(
+            ctrl.backend.current,
+            matrix_from_baseline(&IDENTITY_MATRIX, 5750)
+        );
+
+        // External takeover during slider use is respected without overwriting.
+        let mut other = IDENTITY_MATRIX;
+        other[12] = 0.55;
+        ctrl.backend.current = other;
+        let writes_before = ctrl.backend.set_count;
+        assert!(matches!(ctrl.set_kelvin(3000), ActionOutcome::Error(_)));
+        assert!(!ctrl.is_active());
+        assert!(!ctrl.backend.initialized);
+        assert_eq!(ctrl.backend.set_count, writes_before);
+        assert_eq!(ctrl.backend.current, other);
     }
 }

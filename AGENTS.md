@@ -5,15 +5,16 @@ This file is the working guide for coding agents in this repository. Read
 
 ## Project summary
 
-Twinkle Lite is a low-memory Windows tray app for DDC/CI monitor brightness and
-contrast. It is a replacement for Twinkle Tray, built as one Rust process with raw
-Win32 calls and no web view, GUI toolkit, installer, or runtime dependencies
-other than Windows system DLLs. The design goal is minimal idle memory and CPU:
-one hidden host window, one blocking DDC worker thread, and on-demand UI windows
-(destroyed when closed).
+Twinkle Lite is a low-memory Windows tray app for DDC/CI monitor brightness,
+contrast, and manual desktop-wide night mode warmth. It is a replacement for
+Twinkle Tray, built as one Rust process with raw Win32 calls and no web view,
+GUI toolkit, installer, or runtime dependencies other than Windows system DLLs.
+The design goal is minimal idle memory and CPU: one hidden host window, one
+blocking DDC worker thread, on-demand Magnification API loading, and on-demand
+UI windows (destroyed when closed).
 
-Current size: about 7,800 lines of Rust across 12 modules. Release binary:
-`target/release/twinkle-lite.exe` (about 375 KB).
+Current size: about 9,300 lines of Rust across 12 modules. Release binary:
+`target/release/twinkle-lite.exe` (about 388 KB).
 
 ## Repository facts
 
@@ -41,7 +42,7 @@ cargo build --release
 ```
 
 Expected baseline: `cargo check` and release build have 0 warnings; `cargo test`
-passes 28/28 pure unit tests (CLI parsing, hotkey parsing, INI handling, DDC
+passes 29/29 pure unit tests (CLI parsing, hotkey parsing, INI handling, DDC
 percentage scaling, night mode state machine and matrix invariants). Unit tests
 do not touch hardware, the desktop color matrix, or user settings.
 
@@ -70,12 +71,14 @@ Native Windows programs with `/` switches may need `MSYS2_ARG_CONV_EXCL='*'`.
 | Flyout class | `TwinkleLite.Flyout` |
 | Settings class | `TwinkleLite.Settings` |
 | Hotkey capture control class | `TwinkleLite.Hotkey` |
+| Custom slider control class | `TwinkleLite.Slider` |
 | Overlay class | `TwinkleLite.Overlay` |
 | Single-instance mutex | `Local\TwinkleLite.SingleInstance` |
 | Config file | `%APPDATA%\Twinkle Lite\settings.ini` |
 | Autostart value | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `TwinkleLite` = `"<exe>" --minimized` |
 | CLI IPC | `WM_COPYDATA` to host, magic `0x54574C54` (`TWLT`), reply through a temp reply file |
 | Default step | 10 (valid range 1–25) |
+| Default night mode target | `4000 K` (warm range `2500–6250 K` in `250 K` steps; `6500 K` = off; starts off on launch) |
 | Default hotkeys | `Ctrl+Alt+Up` (brighten), `Ctrl+Alt+Down` (dim); unassigned for turn off displays and night mode (`Warmer`, `Cooler`, `Toggle night mode`) |
 
 The host window is hidden. The flyout, Settings window, and overlay are created
@@ -104,11 +107,13 @@ windows or polling loops will regress the memory target.
 ### `src/app.rs`
 
 - Owns `App`: host window, DPI and theme state, config, cached display list,
-  worker channels, tray icon, optional flyout/settings/overlay states, hotkey
-  status, and CLI request queue.
+  worker channels, tray icon, optional flyout/settings/overlay states,
+  `night_mode: NightModeController`, hotkey status/errors (`[_; HotkeyAction::COUNT]`),
+  and CLI request queue.
 - Host window procedure handles tray callbacks, hotkeys (`WM_HOTKEY`), worker
-  events (`WM_WORKER_EVENT`), CLI `WM_COPYDATA`, rescan triggers
-  (`WM_DISPLAYCHANGE`, power resume), theme/DPI changes, timers, and shutdown.
+  events (`WM_WORKER_EVENT`), CLI `WM_COPYDATA`, rescan and night-mode ownership
+  recheck triggers (`WM_DISPLAYCHANGE`, power resume), theme/DPI changes,
+  timers, and shutdown (`WM_ENDSESSION`, `WM_CLOSE`, `WM_DESTROY`).
 - Hotkeys are registered on the host window with IDs `HOTKEY_BRIGHTEN_ID = 1`,
   `HOTKEY_DIM_ID = 2`, `HOTKEY_MONITORS_OFF_ID = 3`, `HOTKEY_WARMER_ID = 4`,
   `HOTKEY_COOLER_ID = 5`, and `HOTKEY_NIGHT_MODE_ID = 6` via `HotkeyAction`
@@ -128,8 +133,50 @@ windows or polling loops will regress the memory target.
   `ReleaseCapture`). This prevents overlapping `&mut App` borrows. Handle
   `WM_NCDESTROY` before the `modal_active()` check in window procedures so
   cleanup still runs during modal loops.
-- `App::request_exit` unregisters hotkeys, removes the tray icon, saves config,
-  clears `GWLP_USERDATA` before destroying the host, and posts quit.
+- `App::toggle_night_mode`, `App::turn_off_night_mode`, and
+  `App::set_night_mode_kelvin` coordinate night mode actions across hotkeys,
+  the tray context menu (`Night mode` checkable item), the flyout, and
+  Settings, keeping both open UI surfaces synced via `settings_ui::sync_controls`
+  and `flyout::on_night_mode_changed`.
+- `App::refresh_theme` updates both the flyout (`flyout::on_theme_changed`) and
+  Settings (`settings_ui::on_theme_changed`) on `WM_SETTINGCHANGE` /
+  `WM_THEMECHANGED`.
+- `App::request_exit` unregisters hotkeys, restores/releases night mode via
+  `night_mode.shutdown_restore()`, removes the tray icon, saves config, clears
+  `GWLP_USERDATA` before destroying the host, and posts quit. `WM_ENDSESSION`
+  (when `wparam != 0`), `WM_DESTROY`, and `App::shutdown` also call
+  `night_mode.shutdown_restore()`.
+
+### `src/night_mode.rs`
+
+- Pure state machine (`NightModeController<B: ColorBackend>`) plus a small Win32
+  adapter (`Win32ColorBackend`). Unit tests use `FakeBackend` and never touch
+  the real desktop color matrix.
+- `Win32ColorBackend` loads `Magnification.dll` dynamically via `LoadLibraryW` /
+  `GetProcAddress` on demand and releases it with `MagUninitialize` +
+  `FreeLibrary` whenever night mode turns off or loses ownership. Keep it
+  dynamically loaded (do not statically link `Magnification.dll` functions into
+  the IAT) so idle startup memory stays unaffected.
+- Uses a documented 17-entry `KELVIN_GAIN_TABLE` (`2500–6500 K` in `250 K`
+  steps, normalized to `[1.0, 1.0, 1.0]` at `6500 K`). Every 5×5
+  `MAGCOLOREFFECT` matrix is derived directly from the original `baseline`
+  (`matrix_from_baseline`), preserving alpha, black offset, and homogeneous
+  coordinate `[4][4]`; never multiply successive adjustments.
+- Before every change or restore, reads the current desktop matrix and verifies
+  ownership against `last_applied` / `baseline` (`MATRIX_TOLERANCE = 1e-4`). If
+  another app's Magnification color filter is active or took over, relinquishes
+  control without overwriting it and reports the conflict.
+- Verifies writes via readback before updating `active_kelvin` or persisting
+  `NightModeKelvin`. Exposes `warmer()`, `cooler()`, `toggle(saved_kelvin)`,
+  `set_kelvin(kelvin)` (used by UI sliders; normalizes to `2500–6250 K` in
+  `250 K` steps, activates if off, and returns `NoOp` when already at the target
+  step), `turn_off()`, and `active_kelvin()`. Failed restores keep a retryable
+  error (`restore_error`) visible in Settings so the user can retry via the
+  `Turn off night mode` button.
+- `recheck_ownership()` runs on `WM_DISPLAYCHANGE` and `WM_POWERBROADCAST`
+  resume; if Windows cleared the effect, transitions to Off and releases the
+  API so the next toggle restores the saved warm target. Never add a polling
+  timer or a second worker thread.
 
 ### `src/worker.rs`, `src/monitor.rs`
 
@@ -180,10 +227,18 @@ windows or polling loops will regress the memory target.
   `[Display: <stable ID>]` sections with `Brightness` and optional `Name`.
 - `Settings::load` is tolerant: missing file gives defaults; unknown lines/keys
   are ignored; invalid hotkeys are ignored with stderr output; booleans accept
-  `1/true/yes/on` and `0/false/no/off`; `Step` is clamped to 1–25; brightness is
-  clamped to 0–100. `Settings::save` writes `settings.ini.tmp` then renames.
-- `Settings::reset_general` resets General settings to defaults but preserves
-  saved per-display preferences. Reset defaults in the UI uses this.
+  `1/true/yes/on` and `0/false/no/off`; `Step` is clamped to 1–25;
+  `NightModeKelvin` is clamped to `2500–6250` and rounded to the nearest `250 K`
+  step (missing/malformed defaults to `4000`); brightness is clamped to 0–100.
+  `Settings::save` writes `settings.ini.tmp` then renames.
+- `HotkeyAction` (`Brighten`, `Dim`, `MonitorsOff`, `Warmer`, `Cooler`,
+  `NightModeToggle`) is the shared 6-action enum (`COUNT = 6`, `ALL`,
+  `hotkey_id()`, `from_hotkey_id()`, `status_label()`) used with
+  `Settings::hotkey()` / `set_hotkey()` across `app.rs` and `settings_ui.rs`.
+- `Settings::reset_general` resets General settings to defaults (including
+  `NightModeKelvin = 4000` and clearing optional hotkeys) while preserving saved
+  per-display preferences. Reset defaults in the UI uses this after turning
+  night mode off.
 - `Hotkey` stores Win32 modifier bits and a virtual-key code. Display order is
   `Ctrl+Alt+Shift+Win+Key`. Only `F1`–`F24` are allowed without a modifier;
   modifier-only keys and `Esc` are rejected; duplicate bindings are rejected in
@@ -195,23 +250,45 @@ windows or polling loops will regress the memory target.
 ### UI modules
 
 - `src/flyout.rs`: custom GDI popup with Brightness/Contrast tabs, an `All`
-  slider, one slider per display, click/drag handling, Refresh, Esc close,
-  outside-click close, and a gear button that opens Settings. Slider
-  drag updates hardware through worker commands; external/CLI changes refresh
-  open UI via `on_data_changed`.
-- `src/settings_ui.rs`: native top-level Settings window with common controls
-  (trackbar for step 1–25, hotkey capture controls, checkbox buttons, Reset
-  defaults, Close). Capture shows "Press keys..." and errors in red; `Esc`
-  cancels, `Delete`/`Backspace` clears. Closing the window or the titlebar X
-  while capturing must restore hotkey registration (`App::close_settings` /
-  `end_hotkey_capture`). Settings is raised above other windows when opened from
-  the background. It exposes `refresh_status`, `center_on_work_area`, etc.
+  slider, one slider per display, an always-visible `Night mode` section (with
+  a pill On/Off toggle switch, status/Kelvin readout, and live `2500–6250 K`
+  Kelvin slider in `250 K` steps that activates night mode on drag/click),
+  Refresh, Esc close, outside-click close, and a gear button that opens
+  Settings. Brightness/contrast slider drags update hardware through worker
+  commands; external/CLI changes refresh open UI via `on_data_changed`, and
+  external night mode changes refresh via `on_night_mode_changed`.
+- `src/settings_ui.rs`: dark/light-themed top-level Settings window following
+  Windows `AppsUseLightTheme` (with DWM dark titlebar via `apply_popup_dwm` and
+  app icon) using a 3-card layout (Display controls, Night mode, Behavior).
+  All interactive controls are dark/light-styled: custom `TwinkleLite.Slider`
+  controls (mouse + keyboard arrows/Home/End/PageUp/PageDown) for brightness
+  step (`ID_STEP_TRACK`, 1–25) and night mode color temperature
+  (`ID_NIGHT_KELVIN_TRACK`, `2500–6250 K` in `250 K` steps; updates live when
+  active or updates saved `NightModeKelvin` when off), six rebindable
+  `TwinkleLite.Hotkey` capture controls mapped via `HotkeyAction` with
+  cross-action duplicate checking, night mode status text and an owner-drawn
+  toggle button (`ID_NIGHT_MODE_TOGGLE`, labeled `Turn on night mode` when off
+  and `Turn off night mode` when active or restore failed), owner-drawn
+  checkboxes (`ID_RESTORE`, `ID_OVERLAY`, `ID_AUTOSTART` with cached autostart
+  state), owner-drawn `Reset defaults` (which also turns night mode off), and
+  accent `Close` (`DM_GETDEFID` default). Capture shows "Press keys..." and
+  errors in red; `Esc` cancels, `Delete`/`Backspace` clears. Closing the window
+  or the titlebar X while capturing must restore hotkey registration
+  (`App::close_settings` / `end_hotkey_capture`). Settings is raised above
+  other windows when opened from the background. It exposes `refresh_status`,
+  `sync_controls`, `on_theme_changed`, `present_settings`, etc.
 - `src/overlay.rs`: layered, topmost, click-through, no-activate popup showing
-  brightness level or error for about 1.3 s; destroys itself on its hide timer.
-- `src/theme.rs`: dark/light palettes selected from Windows
-  `AppsUseLightTheme`, GDI drawing helpers, DWM corner/dark-mode helpers. Use
-  `scale(px, dpi)` for layout pixels; DPI is per-monitor v2. Follow existing
-  cleanup of fonts, pens, and brushes; do not leak GDI objects.
+  either a DDC/CI level bar (`OverlayContent::Level` via `show`) or text-only
+  night mode status (`OverlayContent::Text` via `show_text`, e.g.
+  `Night mode · 3500 K` / `Night mode off` without a percentage) or errors for
+  about 1.3 s; destroys itself on its hide timer.
+- `src/theme.rs`: dark/light `Palette` (flyout/overlay) and `SettingsPalette`
+  (Settings window and controls) selected from Windows `AppsUseLightTheme`, GDI
+  drawing helpers (`fill_rect` via Win32 `FillRect`, `fill_round_rect`,
+  `stroke_round_rect`, `draw_toggle_switch`, `draw_checkmark`, buffered paint),
+  and DWM corner/dark-mode helpers. Use `scale(px, dpi)` for layout pixels; DPI
+  is per-monitor v2. Follow existing cleanup of fonts, pens, and brushes; do
+  not leak GDI objects.
 - `src/win.rs`: shared conversion/DPI/layout helpers (`wide`, `from_wide`,
   `scale`, `work_area`, `center_on_work_area`, `outer_size`, module instance)
   and message constants (`WM_TRAYICON`, `WM_WORKER_EVENT`). Keep helper
@@ -220,7 +297,7 @@ windows or polling loops will regress the memory target.
 ## Coding conventions and invariants
 
 - Use raw `windows-sys` APIs directly, matching the existing explicit types and
-  casts (`BS_AUTOCHECKBOX as u32 | WS_TABSTOP`, `DwmSetWindowAttribute` u32
+  casts (`BS_OWNERDRAW as u32 | WS_TABSTOP`, `DwmSetWindowAttribute` u32
   attribute IDs, etc.). If a new Win32 API needs another `windows-sys` feature,
   add only that feature to `Cargo.toml`.
 - Window procedures are `unsafe extern "system" fn`. Keep all unsafe Win32 calls
@@ -232,7 +309,8 @@ windows or polling loops will regress the memory target.
   background threads, persistent hidden windows, or extra runtime services.
 - Validate user input at parser/config boundaries. Keep bounds and error strings
   consistent across CLI, Settings, config clamping, and README.
-- Clean up Win32 resources on all paths: unregister hotkeys, remove tray icon,
+- Clean up Win32 resources on all paths: unregister hotkeys, restore and
+  uninitialize night mode (`MagUninitialize` + `FreeLibrary`), remove tray icon,
   destroy owned windows, delete GDI objects, join/stop the worker on exit.
 - Config writes should go through `app.schedule_save()` for debounced user
   changes or `app.save_config_now()` before close/exit. Do not write config on
@@ -246,6 +324,8 @@ windows or polling loops will regress the memory target.
 
 - CLI flag list, bounds, and help text: `src/cli.rs`, `README.md`.
 - Default settings and validation: `src/config.rs`, `README.md`.
+- Night mode Kelvin range, step, default, and behavior: `src/night_mode.rs`,
+  `src/config.rs`, `README.md`.
 - Window class names, config path, Run key/value: used by scripts and tests; do
   not rename without updating `scripts/smoke-test.ps1` and docs.
 - Hotkey behavior: capture UI messages, `Hotkey` parsing, startup registration,
@@ -277,22 +357,27 @@ the real config/registry.
   (and quits it afterward), and closes only Settings/Flyout windows it opened.
   If Settings or the flyout is already open at start, it skips UI open/close
   checks and leaves the existing window alone. Run it with monitors awake.
-- Settings UI, hotkey, overlay, and autostart tests require real input or
-  registry/config writes. After interactive testing, restore default settings
-  (`Step=10`, default hotkeys, restore on, overlay on), ensure no
-  `TwinkleLite` Run value remains, stop any Twinkle Lite process you started,
-  and leave monitors restored. Test scripts/hotkey input helpers created in
-  temp must be deleted afterward; do not add probe projects or temp files to the
-  repo.
+- Settings UI, hotkey, night mode, overlay, and autostart tests require real
+  input, Magnification API calls, or registry/config writes. Before modifying
+  `%APPDATA%\Twinkle Lite\settings.ini`, back up the user's existing config and
+  restore it afterward (or restore defaults if none existed). Ensure no
+  `TwinkleLite` Run value is left behind unless already set, leave the desktop
+  Magnification color matrix at identity, restore monitor brightness/contrast,
+  and stop any Twinkle Lite process you started (if an instance was already
+  running before rebuilding `target/release/twinkle-lite.exe`, quit it cleanly
+  with `--Quit`, rebuild, and relaunch it afterward). Test scripts/helpers
+  created in temp or scratch must be deleted afterward; do not add probe
+  projects or temp files to the repo.
 
 ## Known limits and out of scope for v1
 
 Not verified end-to-end: physical tray-icon mouse click, physical monitor
-unplug/reconnect/restore, suspend/resume, light-theme visual rendering, and UI
-Automation accessibility.
+unplug/reconnect/restore, real OS suspend/resume, HDR displays, full-screen
+exclusive games, light-theme visual rendering, and UI Automation accessibility.
 
-Out of scope for v1: schedules, per-app profiles, monitor rename/reorder UI,
-gamma dimming, localization, installer/MSIX packaging, code signing,
+Out of scope for v1: schedules, sunset/location automation, independent
+per-monitor night mode temperatures, per-app profiles, monitor rename/reorder
+UI, gamma dimming, localization, installer/MSIX packaging, code signing,
 auto-update, and UIA accessibility peers. Do not build these unless the user
 explicitly asks.
 

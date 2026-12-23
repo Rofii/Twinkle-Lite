@@ -21,9 +21,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{modal_active, with_modal, App, Display};
+use crate::night_mode::{
+    normalize_saved_kelvin, MAX_WARM_KELVIN, MIN_KELVIN, STEP_KELVIN,
+};
 use crate::theme::{
     self, apply_popup_dwm, create_font, draw_line, draw_text_left_vcenter,
-    draw_text_right_vcenter, fill_circle, fill_rect, fill_round_rect, rgb, Palette,
+    draw_text_right_vcenter, draw_toggle_switch, fill_circle, fill_rect, fill_round_rect, rgb,
+    Palette,
 };
 use crate::win::{module_instance, rect_contains, scale, wide, work_area};
 use crate::worker::{Command, Source};
@@ -35,8 +39,9 @@ const WA_INACTIVE: u32 = 0;
 const VK_ESCAPE: u32 = 0x1B;
 const DRAG_SEND_MS: u32 = 80;
 const PREVIEW_EXPIRE_MS: u32 = 1600;
-const EMPTY_HEIGHT_LOGICAL: i32 = 150;
+const EMPTY_HEIGHT_LOGICAL: i32 = 122;
 const HEADER_HEIGHT_LOGICAL: i32 = 46;
+const NIGHT_SECTION_HEIGHT_LOGICAL: i32 = 76;
 const FOOTER_HEIGHT_LOGICAL: i32 = 40;
 const ROW_HEIGHT_LOGICAL: i32 = 74;
 const MONITOR_TOP_NO_ALL_LOGICAL: i32 = 54;
@@ -56,6 +61,8 @@ pub enum HitTarget {
     Refresh,
     All,
     Monitor(String),
+    NightToggle,
+    NightSlider,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +96,7 @@ pub struct FlyoutState {
     pub dark: bool,
     pub mode: SliderMode,
     drag: Option<DragState>,
+    night_dragging: bool,
     preview: Option<Preview>,
     hover: Option<HitTarget>,
     tracking_leave: bool,
@@ -107,6 +115,7 @@ impl FlyoutState {
             dark,
             mode: SliderMode::Brightness,
             drag: None,
+            night_dragging: false,
             preview: None,
             hover: None,
             tracking_leave: false,
@@ -249,6 +258,16 @@ enum EmptyState {
     NoContrast,
 }
 
+#[derive(Clone)]
+struct NightSliderHit {
+    hit: RECT,
+    track_left: i32,
+    track_right: i32,
+    center_y: i32,
+    kelvin: u16,
+    active: bool,
+}
+
 struct Layout {
     tab_bright: RECT,
     tab_contrast: Option<RECT>,
@@ -258,6 +277,9 @@ struct Layout {
     all: Option<SliderHit>,
     monitors: Vec<MonitorHit>,
     empty: Option<EmptyState>,
+    night_sep_y: i32,
+    night_toggle: RECT,
+    night_slider: NightSliderHit,
     footer_sep_y: i32,
     refresh: Option<RECT>,
     target_count: usize,
@@ -267,7 +289,10 @@ fn compute_height(app: &App, mode: SliderMode, dpi: f32) -> i32 {
     let targets = target_indices(app, mode).len();
     if app.displays.is_empty() || targets == 0 {
         return scale(
-            HEADER_HEIGHT_LOGICAL + EMPTY_HEIGHT_LOGICAL + FOOTER_HEIGHT_LOGICAL,
+            HEADER_HEIGHT_LOGICAL
+                + EMPTY_HEIGHT_LOGICAL
+                + NIGHT_SECTION_HEIGHT_LOGICAL
+                + FOOTER_HEIGHT_LOGICAL,
             dpi,
         );
     }
@@ -277,7 +302,10 @@ fn compute_height(app: &App, mode: SliderMode, dpi: f32) -> i32 {
         MONITOR_TOP_NO_ALL_LOGICAL
     };
     scale(
-        monitors_top + ROW_HEIGHT_LOGICAL * targets as i32 + FOOTER_HEIGHT_LOGICAL,
+        monitors_top
+            + ROW_HEIGHT_LOGICAL * targets as i32
+            + NIGHT_SECTION_HEIGHT_LOGICAL
+            + FOOTER_HEIGHT_LOGICAL,
         dpi,
     )
 }
@@ -333,6 +361,32 @@ fn make_layout(
     };
 
     let footer_sep_y = height - scale(34, dpi);
+    let night_sep_y = footer_sep_y - scale(NIGHT_SECTION_HEIGHT_LOGICAL, dpi);
+    let track_left = margin + scale(7, dpi);
+    let track_right = width - margin - scale(7, dpi);
+    let night_toggle = RECT {
+        left: width - margin - scale(38, dpi),
+        top: night_sep_y + scale(13, dpi),
+        right: width - margin,
+        bottom: night_sep_y + scale(33, dpi),
+    };
+    let night_kelvin = app
+        .night_mode
+        .active_kelvin()
+        .unwrap_or_else(|| normalize_saved_kelvin(app.config.night_mode_kelvin));
+    let night_slider = NightSliderHit {
+        hit: RECT {
+            left: margin,
+            top: night_sep_y + scale(36, dpi),
+            right: width - margin,
+            bottom: night_sep_y + scale(68, dpi),
+        },
+        track_left,
+        track_right,
+        center_y: night_sep_y + scale(52, dpi),
+        kelvin: night_kelvin,
+        active: app.night_mode.is_active(),
+    };
     let refresh = Some(RECT {
         left: width - margin - scale(62, dpi),
         top: footer_sep_y + scale(2, dpi),
@@ -349,6 +403,9 @@ fn make_layout(
         all: None,
         monitors: Vec::new(),
         empty,
+        night_sep_y,
+        night_toggle,
+        night_slider,
         footer_sep_y,
         refresh,
         target_count: targets.len(),
@@ -357,8 +414,6 @@ fn make_layout(
         return layout;
     }
 
-    let track_left = margin + scale(7, dpi);
-    let track_right = width - margin - scale(7, dpi);
     let mut block_top = if targets.len() > 1 {
         let all_hit_rect = RECT {
             left: margin,
@@ -428,6 +483,12 @@ fn hit_test(app: &App, state: &FlyoutState, x: i32, y: i32) -> Option<HitTarget>
             return Some(HitTarget::Refresh);
         }
     }
+    if rect_contains(&layout.night_toggle, x, y) {
+        return Some(HitTarget::NightToggle);
+    }
+    if rect_contains(&layout.night_slider.hit, x, y) {
+        return Some(HitTarget::NightSlider);
+    }
     if let Some(all) = &layout.all {
         if rect_contains(&all.hit, x, y) {
             return Some(all.target.clone());
@@ -445,6 +506,19 @@ fn value_from_x(x: i32, track_left: i32, track_right: i32) -> u8 {
     let span = (track_right - track_left).max(1);
     let frac = ((x - track_left) as f32 / span as f32).clamp(0.0, 1.0);
     (frac * 100.0).round() as u8
+}
+
+fn kelvin_from_x(x: i32, track_left: i32, track_right: i32) -> u16 {
+    let span = (track_right - track_left).max(1);
+    let frac = ((x - track_left) as f32 / span as f32).clamp(0.0, 1.0);
+    let max_steps = (MAX_WARM_KELVIN - MIN_KELVIN) / STEP_KELVIN;
+    let step = (frac * max_steps as f32).round() as u16;
+    MIN_KELVIN + step.min(max_steps) * STEP_KELVIN
+}
+
+fn kelvin_fraction(kelvin: u16) -> f32 {
+    let clamped = kelvin.clamp(MIN_KELVIN, MAX_WARM_KELVIN);
+    (clamped - MIN_KELVIN) as f32 / (MAX_WARM_KELVIN - MIN_KELVIN) as f32
 }
 
 fn send_target_value(app: &mut App, target: &HitTarget, mode: SliderMode, pct: u8) {
@@ -674,6 +748,15 @@ pub fn on_theme_changed(app: &mut App) {
     }
 }
 
+pub fn on_night_mode_changed(app: &mut App) {
+    let Some(state) = app.flyout.as_ref() else {
+        return;
+    };
+    unsafe {
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
+    }
+}
+
 fn begin_drag(app: &mut App, hwnd: HWND, target: HitTarget, mode: SliderMode, value: u8) {
     {
         let Some(state) = app.flyout.as_mut() else {
@@ -848,10 +931,15 @@ fn switch_mode(app: &mut App, mode: SliderMode) {
     on_data_changed(app);
 }
 
-fn draw_slider(
+fn draw_slider_bar(
     hdc: HDC,
     palette: &Palette,
-    slider: &SliderHit,
+    track_left: i32,
+    track_right: i32,
+    center_y: i32,
+    frac: f32,
+    fill_color: windows_sys::Win32::Foundation::COLORREF,
+    thumb_center: windows_sys::Win32::Foundation::COLORREF,
     hovered: bool,
     dragging: bool,
     dpi: f32,
@@ -859,9 +947,10 @@ fn draw_slider(
     let s = dpi / 96.0;
     let track_h = scale(6, dpi).max(2);
     let track_r = track_h / 2;
-    let left = slider.track_left;
-    let right = slider.track_right;
-    let cy = slider.center_y;
+    let left = track_left;
+    let right = track_right;
+    let cy = center_y;
+    let clamped = frac.clamp(0.0, 1.0);
     let track_rect = RECT {
         left,
         top: cy - track_h / 2,
@@ -870,7 +959,7 @@ fn draw_slider(
     };
     fill_round_rect(hdc, track_rect, track_r, palette.track);
     let span = (right - left).max(1);
-    let fill_w = (span as f32 * slider.value.min(100) as f32 / 100.0).round() as i32;
+    let fill_w = (span as f32 * clamped).round() as i32;
     if fill_w > 0 {
         let min_w = (track_r * 2).min(span);
         let right_fill = (left + fill_w.max(min_w)).min(right);
@@ -883,24 +972,46 @@ fn draw_slider(
                 bottom: cy + track_h / 2,
             },
             track_r,
-            palette.accent,
+            fill_color,
         );
     }
-    let cx = left + ((span as f32 * slider.value.min(100) as f32 / 100.0).round() as i32);
-    let cx = cx.clamp(left, right);
+    let cx = (left + (span as f32 * clamped).round() as i32).clamp(left, right);
     let radius = if hovered || dragging {
         (8.0 * s).round() as i32
     } else {
         (7.0 * s).round() as i32
     };
     fill_circle(hdc, cx, cy, radius + (2.0 * s).round() as i32, palette.bg);
-    fill_circle(hdc, cx, cy, radius, palette.accent);
+    fill_circle(hdc, cx, cy, radius, fill_color);
     fill_circle(
         hdc,
         cx,
         cy,
         (radius as f32 * 0.56).round() as i32,
+        thumb_center,
+    );
+}
+
+fn draw_slider(
+    hdc: HDC,
+    palette: &Palette,
+    slider: &SliderHit,
+    hovered: bool,
+    dragging: bool,
+    dpi: f32,
+) {
+    draw_slider_bar(
+        hdc,
+        palette,
+        slider.track_left,
+        slider.track_right,
+        slider.center_y,
+        slider.value.min(100) as f32 / 100.0,
+        palette.accent,
         rgb(255, 255, 255),
+        hovered,
+        dragging,
+        dpi,
     );
 }
 
@@ -1001,7 +1112,7 @@ fn draw(app: &App, state: &FlyoutState, hdc: HDC) {
                 "Try the Brightness tab.",
             ),
         };
-        let content_h = layout.footer_sep_y - layout.content_top;
+        let content_h = layout.night_sep_y - layout.content_top;
         let mid = layout.content_top + content_h / 2;
         let title_rect = RECT {
             left: scale(28, dpi),
@@ -1141,6 +1252,104 @@ fn draw(app: &App, state: &FlyoutState, hdc: HDC) {
         draw_slider(hdc, palette, &monitor.slider, hovered, dragging, dpi);
     }
 
+    // Night mode section (always available regardless of Brightness/Contrast tab).
+    draw_line(
+        hdc,
+        margin,
+        layout.night_sep_y,
+        w - margin,
+        layout.night_sep_y,
+        palette.separator,
+    );
+    let night_label_rect = RECT {
+        left: margin,
+        top: layout.night_sep_y + scale(11, dpi),
+        right: layout.night_toggle.left - scale(108, dpi),
+        bottom: layout.night_sep_y + scale(35, dpi),
+    };
+    draw_text_left_vcenter(
+        hdc,
+        "Night mode",
+        night_label_rect,
+        palette.text,
+        state.fonts.name,
+        true,
+    );
+    let night_value_rect = RECT {
+        left: night_label_rect.right + scale(4, dpi),
+        top: layout.night_sep_y + scale(11, dpi),
+        right: layout.night_toggle.left - scale(10, dpi),
+        bottom: layout.night_sep_y + scale(35, dpi),
+    };
+    let (night_value_text, night_value_color, night_value_font) =
+        if app.night_mode.has_restore_error() {
+            (
+                "Restore failed".to_string(),
+                palette.danger,
+                state.fonts.value,
+            )
+        } else if app.night_mode.settings_error().is_some() && !layout.night_slider.active {
+            (
+                "Filter conflict".to_string(),
+                palette.danger,
+                state.fonts.sub,
+            )
+        } else if layout.night_slider.active {
+            (
+                format!("{} K", layout.night_slider.kelvin),
+                palette.accent_text,
+                state.fonts.value,
+            )
+        } else {
+            (
+                format!("Off · {} K", layout.night_slider.kelvin),
+                palette.muted,
+                state.fonts.sub,
+            )
+        };
+    draw_text_right_vcenter(
+        hdc,
+        &night_value_text,
+        night_value_rect,
+        night_value_color,
+        night_value_font,
+    );
+    draw_toggle_switch(
+        hdc,
+        layout.night_toggle,
+        layout.night_slider.active,
+        state.hover == Some(HitTarget::NightToggle),
+        palette.accent,
+        palette.bg_alt,
+        palette.muted,
+        rgb(26, 26, 26),
+        palette.muted,
+    );
+    let night_hovered = state.hover == Some(HitTarget::NightSlider);
+    let night_fill = if layout.night_slider.active || night_hovered || state.night_dragging {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    let night_thumb_center = if layout.night_slider.active || night_hovered || state.night_dragging {
+        rgb(255, 255, 255)
+    } else {
+        palette.bg_alt
+    };
+    draw_slider_bar(
+        hdc,
+        palette,
+        layout.night_slider.track_left,
+        layout.night_slider.track_right,
+        layout.night_slider.center_y,
+        kelvin_fraction(layout.night_slider.kelvin),
+        night_fill,
+        night_thumb_center,
+        night_hovered,
+        state.night_dragging,
+        dpi,
+    );
+
     // Footer.
     draw_line(
         hdc,
@@ -1277,6 +1486,35 @@ pub unsafe extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 let x = if x >= 0x8000 { x - 0x10000 } else { x };
                 let y = ((lparam as i32) >> 16) & 0xFFFF;
                 let y = if y >= 0x8000 { y - 0x10000 } else { y };
+                let night_dragging = app
+                    .flyout
+                    .as_ref()
+                    .map(|state| state.night_dragging)
+                    .unwrap_or(false);
+                if night_dragging {
+                    let kelvin = {
+                        let Some(state) = app.flyout.as_ref() else {
+                            return 0;
+                        };
+                        let mut client: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut client);
+                        let layout = make_layout(
+                            app,
+                            Some(state),
+                            client.right,
+                            client.bottom,
+                            state.dpi,
+                            state.mode,
+                        );
+                        kelvin_from_x(
+                            x,
+                            layout.night_slider.track_left,
+                            layout.night_slider.track_right,
+                        )
+                    };
+                    app.set_night_mode_kelvin(kelvin, true);
+                    return 0;
+                }
                 let dragging = app
                     .flyout
                     .as_ref()
@@ -1362,6 +1600,40 @@ pub unsafe extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                         switch_mode(app, SliderMode::Contrast);
                         return 0;
                     }
+                    HitTarget::NightToggle => {
+                        app.toggle_night_mode(false);
+                        return 0;
+                    }
+                    HitTarget::NightSlider => {
+                        let kelvin = {
+                            let Some(state) = app.flyout.as_ref() else {
+                                return 0;
+                            };
+                            let mut client: RECT = std::mem::zeroed();
+                            GetClientRect(hwnd, &mut client);
+                            let layout = make_layout(
+                                app,
+                                Some(state),
+                                client.right,
+                                client.bottom,
+                                state.dpi,
+                                state.mode,
+                            );
+                            kelvin_from_x(
+                                x,
+                                layout.night_slider.track_left,
+                                layout.night_slider.track_right,
+                            )
+                        };
+                        if let Some(state) = app.flyout.as_mut() {
+                            state.night_dragging = true;
+                        }
+                        with_modal(|| {
+                            SetCapture(hwnd);
+                        });
+                        app.set_night_mode_kelvin(kelvin, true);
+                        return 0;
+                    }
                     HitTarget::All | HitTarget::Monitor(_) => {
                         let slider_info = {
                             let Some(state) = app.flyout.as_ref() else {
@@ -1406,10 +1678,29 @@ pub unsafe extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 0
             }
             WM_LBUTTONUP => {
+                if let Some(state) = app.flyout.as_mut() {
+                    if state.night_dragging {
+                        state.night_dragging = false;
+                        with_modal(|| {
+                            if GetCapture() == hwnd {
+                                ReleaseCapture();
+                            }
+                        });
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
+                }
                 finish_drag(app, hwnd);
                 0
             }
             WM_CAPTURECHANGED => {
+                if let Some(state) = app.flyout.as_mut() {
+                    if state.night_dragging {
+                        state.night_dragging = false;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
+                }
                 finish_drag(app, hwnd);
                 0
             }
