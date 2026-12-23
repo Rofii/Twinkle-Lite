@@ -1,0 +1,595 @@
+//! Persistent settings, hotkey serialization and the HKCU autostart value.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+
+use crate::win::{app_data_dir, wide};
+
+pub const CONFIG_FILE: &str = "settings.ini";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "TwinkleLite";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub fn new(mods: u32, vk: u32) -> Self {
+        Self {
+            mods: mods & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN),
+            vk,
+        }
+    }
+
+    pub fn default_brighten() -> Self {
+        Self::new(MOD_CONTROL | MOD_ALT, VK_UP as u32)
+    }
+
+    pub fn default_dim() -> Self {
+        Self::new(MOD_CONTROL | MOD_ALT, VK_DOWN as u32)
+    }
+
+    pub fn is_modifier_key(vk: u32) -> bool {
+        matches!(
+            vk,
+            v if v == VK_SHIFT as u32
+                || v == VK_CONTROL as u32
+                || v == VK_MENU as u32
+                || v == VK_LWIN as u32
+                || v == VK_RWIN as u32
+                || (0xA0..=0xA5).contains(&v)
+        )
+    }
+
+    pub fn is_function_key(vk: u32) -> bool {
+        (0x70..=0x87).contains(&vk)
+    }
+
+    /// Keys that are safe as a global shortcut without a modifier.
+    /// Only function keys are allowed bare so navigation keys are never hijacked.
+    pub fn is_allowed_bare_key(vk: u32) -> bool {
+        Self::is_function_key(vk)
+    }
+
+    pub fn display(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.mods & MOD_CONTROL != 0 {
+            parts.push("Ctrl");
+        }
+        if self.mods & MOD_ALT != 0 {
+            parts.push("Alt");
+        }
+        if self.mods & MOD_SHIFT != 0 {
+            parts.push("Shift");
+        }
+        if self.mods & MOD_WIN != 0 {
+            parts.push("Win");
+        }
+        let key = key_name(self.vk);
+        parts.push(&key);
+        parts.join("+")
+    }
+
+    pub fn parse(text: &str) -> Option<Option<Self>> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Some(None);
+        }
+        let mut mods = 0u32;
+        let mut key_vk = None;
+        for token in trimmed.split('+') {
+            let part = token.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mods |= MOD_CONTROL,
+                "alt" => mods |= MOD_ALT,
+                "shift" => mods |= MOD_SHIFT,
+                "win" | "windows" | "super" => mods |= MOD_WIN,
+                _ => {
+                    if key_vk.is_some() {
+                        return None;
+                    }
+                    key_vk = match vk_from_name(part) {
+                        Some(vk) => Some(vk),
+                        None => return None,
+                    };
+                }
+            }
+        }
+        let vk = match key_vk {
+            Some(vk) => vk,
+            None => return None,
+        };
+        if mods == 0 && !Self::is_allowed_bare_key(vk) {
+            return None;
+        }
+        if vk == 0 || Self::is_modifier_key(vk) || vk == VK_ESCAPE as u32 {
+            return None;
+        }
+        Some(Some(Self::new(mods, vk)))
+    }
+}
+
+pub fn key_name(vk: u32) -> String {
+    match vk {
+        v if v == VK_LEFT as u32 => "Left".into(),
+        v if v == VK_RIGHT as u32 => "Right".into(),
+        v if v == VK_UP as u32 => "Up".into(),
+        v if v == VK_DOWN as u32 => "Down".into(),
+        v if v == VK_PRIOR as u32 => "PageUp".into(),
+        v if v == VK_NEXT as u32 => "PageDown".into(),
+        v if v == VK_HOME as u32 => "Home".into(),
+        v if v == VK_END as u32 => "End".into(),
+        v if v == VK_INSERT as u32 => "Insert".into(),
+        v if v == VK_DELETE as u32 => "Delete".into(),
+        v if v == VK_SPACE as u32 => "Space".into(),
+        v if v == VK_TAB as u32 => "Tab".into(),
+        v if v == VK_BACK as u32 => "Backspace".into(),
+        v if v == VK_RETURN as u32 => "Enter".into(),
+        v if (0x30..=0x39).contains(&v) => char::from_u32(v).unwrap_or('0').to_string(),
+        v if (0x41..=0x5A).contains(&v) => char::from_u32(v).unwrap_or('A').to_string(),
+        v if (0x70..=0x87).contains(&v) => format!("F{}", v - 0x6F),
+        0xBA => "Semicolon".into(),
+        0xBB => "Equals".into(),
+        0xBC => "Comma".into(),
+        0xBD => "Minus".into(),
+        0xBE => "Period".into(),
+        0xBF => "Slash".into(),
+        0xC0 => "Backtick".into(),
+        0xDB => "LeftBracket".into(),
+        0xDC => "Backslash".into(),
+        0xDD => "RightBracket".into(),
+        0xDE => "Quote".into(),
+        v => format!("VK_0x{v:02X}"),
+    }
+}
+
+pub fn vk_from_name(name: &str) -> Option<u32> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "left" => return Some(VK_LEFT as u32),
+        "right" => return Some(VK_RIGHT as u32),
+        "up" => return Some(VK_UP as u32),
+        "down" => return Some(VK_DOWN as u32),
+        "pageup" | "pgup" => return Some(VK_PRIOR as u32),
+        "pagedown" | "pgdn" => return Some(VK_NEXT as u32),
+        "home" => return Some(VK_HOME as u32),
+        "end" => return Some(VK_END as u32),
+        "insert" | "ins" => return Some(VK_INSERT as u32),
+        "delete" | "del" => return Some(VK_DELETE as u32),
+        "space" => return Some(VK_SPACE as u32),
+        "tab" => return Some(VK_TAB as u32),
+        "backspace" => return Some(VK_BACK as u32),
+        "enter" | "return" => return Some(VK_RETURN as u32),
+        "semicolon" => return Some(0xBA),
+        "equals" | "equal" => return Some(0xBB),
+        "comma" => return Some(0xBC),
+        "minus" => return Some(0xBD),
+        "period" | "dot" => return Some(0xBE),
+        "slash" => return Some(0xBF),
+        "backtick" | "grave" => return Some(0xC0),
+        "leftbracket" => return Some(0xDB),
+        "backslash" => return Some(0xDC),
+        "rightbracket" => return Some(0xDD),
+        "quote" => return Some(0xDE),
+        _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x6F + n);
+            }
+        }
+    }
+    if lower.starts_with("vk_0x") {
+        return u32::from_str_radix(&lower[5..], 16).ok();
+    }
+    let chars: Vec<char> = name.trim().chars().collect();
+    if chars.len() == 1 {
+        let c = chars[0].to_ascii_uppercase();
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayPref {
+    pub name: Option<String>,
+    pub brightness: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub step: u8,
+    pub hotkey_brighten: Option<Hotkey>,
+    pub hotkey_dim: Option<Hotkey>,
+    pub hotkey_monitors_off: Option<Hotkey>,
+    pub restore_brightness: bool,
+    pub show_overlay: bool,
+    pub displays: BTreeMap<String, DisplayPref>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            step: 10,
+            hotkey_brighten: Some(Hotkey::default_brighten()),
+            hotkey_dim: Some(Hotkey::default_dim()),
+            hotkey_monitors_off: None,
+            restore_brightness: true,
+            show_overlay: true,
+            displays: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn reset_general(&mut self) {
+        let displays = std::mem::take(&mut self.displays);
+        *self = Self::default();
+        self.displays = displays;
+    }
+
+    pub fn config_path() -> PathBuf {
+        app_data_dir().join(CONFIG_FILE)
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::from_ini(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Could not create config folder: {e}"))?;
+        }
+        let tmp = path.with_extension("ini.tmp");
+        fs::write(&tmp, self.to_ini()).map_err(|e| format!("Could not write settings: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("Could not replace settings: {e}"))?;
+        Ok(())
+    }
+
+    pub fn to_ini(&self) -> String {
+        let mut out = String::new();
+        out.push_str("[General]\r\n");
+        out.push_str(&format!("Step={}\r\n", self.step));
+        out.push_str(&format!(
+            "HotkeyBrighten={}\r\n",
+            self.hotkey_brighten.map(|h| h.display()).unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "HotkeyDim={}\r\n",
+            self.hotkey_dim.map(|h| h.display()).unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "HotkeyMonitorsOff={}\r\n",
+            self.hotkey_monitors_off
+                .map(|h| h.display())
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "RestoreBrightness={}\r\n",
+            if self.restore_brightness { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "ShowOverlay={}\r\n",
+            if self.show_overlay { 1 } else { 0 }
+        ));
+        for (id, pref) in &self.displays {
+            if pref.name.is_none() && pref.brightness.is_none() {
+                continue;
+            }
+            let clean_id = id.replace(['\r', '\n'], "");
+            out.push_str(&format!("\r\n[Display: {clean_id}]\r\n"));
+            if let Some(brightness) = pref.brightness {
+                out.push_str(&format!("Brightness={}\r\n", brightness.min(100)));
+            }
+            if let Some(name) = &pref.name {
+                let clean = name.replace(['\r', '\n', '='], " ").trim().to_string();
+                if !clean.is_empty() {
+                    out.push_str(&format!("Name={clean}\r\n"));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn from_ini(text: &str) -> Self {
+        let mut settings = Self::default();
+        let mut section = String::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = rest.trim().to_string();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            if section.eq_ignore_ascii_case("General") {
+                match key {
+                    "Step" => {
+                        if let Ok(step) = value.parse::<u8>() {
+                            settings.step = step.clamp(1, 25);
+                        }
+                    }
+                    "HotkeyBrighten" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_brighten = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyBrighten value: {value}"),
+                    },
+                    "HotkeyDim" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_dim = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyDim value: {value}"),
+                    },
+                    "HotkeyMonitorsOff" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_monitors_off = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyMonitorsOff value: {value}"),
+                    },
+                    "RestoreBrightness" => {
+                        settings.restore_brightness = parse_bool(value).unwrap_or(settings.restore_brightness);
+                    }
+                    "ShowOverlay" => {
+                        settings.show_overlay = parse_bool(value).unwrap_or(settings.show_overlay);
+                    }
+                    _ => {}
+                }
+            } else if let Some(id) = section.strip_prefix("Display:") {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let entry = settings.displays.entry(id.to_string()).or_default();
+                match key {
+                    "Brightness" => {
+                        if let Ok(b) = value.parse::<u8>() {
+                            entry.brightness = Some(b.min(100));
+                        }
+                    }
+                    "Name" => {
+                        let clean = value.replace(['\r', '\n'], " ").trim().to_string();
+                        entry.name = if clean.is_empty() { None } else { Some(clean) };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Remove empty entries created by unknown keys.
+        settings
+            .displays
+            .retain(|_, pref| pref.name.is_some() || pref.brightness.is_some());
+        settings
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub mod autostart {
+    use super::*;
+
+    fn current_command() -> String {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "twinkle-lite.exe".to_string());
+        format!("\"{exe}\" --minimized")
+    }
+
+    pub fn is_enabled() -> bool {
+        let key = wide(RUN_KEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        let name = wide(RUN_VALUE);
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        status == 0 && size > 0 && kind == REG_SZ
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<(), String> {
+        let key = wide(RUN_KEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("Could not open the startup registry key (error {status})."));
+        }
+        let name = wide(RUN_VALUE);
+        let result = if enabled {
+            let command = wide(&current_command());
+            let bytes = command.len() * std::mem::size_of::<u16>();
+            let status = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    command.as_ptr() as *const u8,
+                    bytes as u32,
+                )
+            };
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!("Could not enable Start with Windows (error {status})."))
+            }
+        } else {
+            let status = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+            if status == 0 || status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("Could not disable Start with Windows (error {status})."))
+            }
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        result
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_hotkeys_round_trip() {
+        let bright = Hotkey::default_brighten();
+        assert_eq!(bright.display(), "Ctrl+Alt+Up");
+        assert_eq!(Hotkey::parse("Ctrl+Alt+Up"), Some(Some(bright)));
+        let dim = Hotkey::default_dim();
+        assert_eq!(dim.display(), "Ctrl+Alt+Down");
+        assert_eq!(Hotkey::parse("Ctrl+Alt+Down"), Some(Some(dim)));
+    }
+
+    #[test]
+    fn hotkey_parse_formats_various_keys() {
+        let cases = [
+            "Ctrl+Shift+F9",
+            "Alt+PageUp",
+            "Alt+Win+Left",
+            "Ctrl+Alt+Shift+Win+Semicolon",
+            "F12",
+        ];
+        for case in cases {
+            let parsed = Hotkey::parse(case).unwrap().unwrap();
+            assert_eq!(parsed.display(), case, "round trip {case}");
+        }
+    }
+
+    #[test]
+    fn hotkey_rejects_invalid_values() {
+        assert_eq!(Hotkey::parse(""), Some(None));
+        assert_eq!(Hotkey::parse("None"), Some(None));
+        assert_eq!(Hotkey::parse("A"), None); // bare letter rejected
+        assert_eq!(Hotkey::parse("Ctrl+Alt"), None); // only modifiers
+        assert_eq!(Hotkey::parse("Ctrl+NotAKey"), None);
+        assert_eq!(Hotkey::parse("Ctrl+A+B"), None); // two keys
+        assert_eq!(Hotkey::parse("Home"), None); // bare navigation keys rejected
+        assert_eq!(Hotkey::parse("End"), None);
+        assert_eq!(Hotkey::parse("PageUp"), None);
+        assert_eq!(Hotkey::parse("PageDown"), None);
+        assert_eq!(Hotkey::parse("Up"), None);
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.hotkey_monitors_off, None);
+        settings.step = 7;
+        settings.hotkey_brighten = Some(Hotkey::parse("Ctrl+Alt+Shift+F9").unwrap().unwrap());
+        settings.hotkey_dim = None;
+        settings.hotkey_monitors_off = Some(Hotkey::parse("Ctrl+Alt+End").unwrap().unwrap());
+        settings.restore_brightness = false;
+        settings.show_overlay = true;
+        settings.displays.insert(
+            r"\\?\DISPLAY#GSM5CE4#5&1ff9c080&0&UID4357#{e6f07b5f}".into(),
+            DisplayPref {
+                name: Some("Left".into()),
+                brightness: Some(42),
+            },
+        );
+        let text = settings.to_ini();
+        let loaded = Settings::from_ini(&text);
+        assert_eq!(loaded, settings);
+        assert!(text.contains("[Display: \\\\?\\DISPLAY#GSM5CE4"));
+    }
+
+    #[test]
+    fn config_tolerates_bad_lines_and_clamps() {
+        let text = "\
+not a section
+[General]
+Step=99
+RestoreBrightness=banana
+HotkeyBrighten=Ctrl+Alt+Up
+HotkeyDim=
+HotkeyMonitorsOff=InvalidKey
+[Display: id1]
+Brightness=250
+Name= Desk 
+[Unknown]
+Foo=Bar
+";
+        let s = Settings::from_ini(text);
+        assert_eq!(s.step, 25);
+        assert!(s.restore_brightness);
+        assert_eq!(s.hotkey_dim, None);
+        assert_eq!(s.hotkey_monitors_off, None);
+        assert_eq!(s.displays["id1"].brightness, Some(100));
+        assert_eq!(s.displays["id1"].name.as_deref(), Some("Desk"));
+    }
+
+    #[test]
+    fn bare_function_keys_are_valid() {
+        let parsed = Hotkey::parse("F9").unwrap().unwrap();
+        assert_eq!(parsed.display(), "F9");
+        assert_eq!(parsed.mods, 0);
+    }
+}
