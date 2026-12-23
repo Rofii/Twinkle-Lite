@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod flyout;
 mod monitor;
+mod night_mode;
 mod overlay;
 mod settings_ui;
 mod theme;

@@ -12,8 +12,8 @@ other than Windows system DLLs. The design goal is minimal idle memory and CPU:
 one hidden host window, one blocking DDC worker thread, and on-demand UI windows
 (destroyed when closed).
 
-Current size: about 6,800 lines of Rust across 11 modules. Release binary:
-`target/release/twinkle-lite.exe` (about 354 KB).
+Current size: about 7,800 lines of Rust across 12 modules. Release binary:
+`target/release/twinkle-lite.exe` (about 375 KB).
 
 ## Repository facts
 
@@ -41,8 +41,9 @@ cargo build --release
 ```
 
 Expected baseline: `cargo check` and release build have 0 warnings; `cargo test`
-passes 16/16 pure unit tests (CLI parsing, hotkey parsing, INI handling, DDC
-percentage scaling). Unit tests do not touch hardware or user settings.
+passes 28/28 pure unit tests (CLI parsing, hotkey parsing, INI handling, DDC
+percentage scaling, night mode state machine and matrix invariants). Unit tests
+do not touch hardware, the desktop color matrix, or user settings.
 
 For UI, CLI, hotkey, autostart, or DDC changes, also run the hardware smoke test
 when monitors are awake:
@@ -75,7 +76,7 @@ Native Windows programs with `/` switches may need `MSYS2_ARG_CONV_EXCL='*'`.
 | Autostart value | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `TwinkleLite` = `"<exe>" --minimized` |
 | CLI IPC | `WM_COPYDATA` to host, magic `0x54574C54` (`TWLT`), reply through a temp reply file |
 | Default step | 10 (valid range 1–25) |
-| Default hotkeys | `Ctrl+Alt+Up` (brighten), `Ctrl+Alt+Down` (dim), unassigned (turn off displays) |
+| Default hotkeys | `Ctrl+Alt+Up` (brighten), `Ctrl+Alt+Down` (dim); unassigned for turn off displays and night mode (`Warmer`, `Cooler`, `Toggle night mode`) |
 
 The host window is hidden. The flyout, Settings window, and overlay are created
 on demand and destroyed on close (`FlyoutState`, `SettingsState`, and
@@ -109,8 +110,10 @@ windows or polling loops will regress the memory target.
   events (`WM_WORKER_EVENT`), CLI `WM_COPYDATA`, rescan triggers
   (`WM_DISPLAYCHANGE`, power resume), theme/DPI changes, timers, and shutdown.
 - Hotkeys are registered on the host window with IDs `HOTKEY_BRIGHTEN_ID = 1`,
-  `HOTKEY_DIM_ID = 2`, and `HOTKEY_MONITORS_OFF_ID = 3` with `MOD_NOREPEAT`.
-  During Settings capture the global hotkeys are unregistered;
+  `HOTKEY_DIM_ID = 2`, `HOTKEY_MONITORS_OFF_ID = 3`, `HOTKEY_WARMER_ID = 4`,
+  `HOTKEY_COOLER_ID = 5`, and `HOTKEY_NIGHT_MODE_ID = 6` via `HotkeyAction`
+  with `MOD_NOREPEAT`. Night mode hotkeys dispatch independently of the DDC
+  worker. During Settings capture the global hotkeys are unregistered;
   `end_hotkey_capture` re-registers them. Runtime failures (shortcut already in
   use) are stored as status and shown in Settings, not panics.
 - Debounced/one-shot timers: `TIMER_SAVE` (400 ms), `TIMER_RESCAN` (500 ms),
@@ -172,7 +175,8 @@ windows or polling loops will regress the memory target.
 ### `src/config.rs`
 
 - INI format: `[General]` with `Step`, `HotkeyBrighten`, `HotkeyDim`,
-  `HotkeyMonitorsOff`, `RestoreBrightness`, `ShowOverlay`;
+  `HotkeyMonitorsOff`, `NightModeKelvin`, `HotkeyWarmer`, `HotkeyCooler`,
+  `HotkeyNightMode`, `RestoreBrightness`, `ShowOverlay`;
   `[Display: <stable ID>]` sections with `Brightness` and optional `Name`.
 - `Settings::load` is tolerant: missing file gives defaults; unknown lines/keys
   are ignored; invalid hotkeys are ignored with stderr output; booleans accept

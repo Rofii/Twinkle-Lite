@@ -26,27 +26,38 @@ const OVERLAY_CLASS: &str = "TwinkleLite.Overlay";
 const TIMER_HIDE: usize = 1;
 const OVERLAY_DURATION_MS: u32 = 1300;
 
+pub enum OverlayContent {
+    Level {
+        title: String,
+        value: Option<u8>,
+        error: Option<String>,
+    },
+    Text {
+        message: String,
+        error: Option<String>,
+        accent: bool,
+    },
+}
+
 pub struct OverlayState {
     pub hwnd: HWND,
-    pub title: String,
-    pub value: Option<u8>,
-    pub error: Option<String>,
+    pub content: OverlayContent,
     pub dpi: f32,
     pub font_label: HFONT,
     pub font_value: HFONT,
+    pub font_text: HFONT,
     pub font_error: HFONT,
 }
 
 impl OverlayState {
-    fn new(hwnd: HWND, dpi: f32, title: &str, value: Option<u8>, error: Option<&str>) -> Self {
+    fn new(hwnd: HWND, dpi: f32, content: OverlayContent) -> Self {
         Self {
             hwnd,
-            title: title.to_string(),
-            value,
-            error: error.map(str::to_string),
+            content,
             dpi,
             font_label: create_font("Segoe UI", scale(12, dpi), 600),
             font_value: create_font("Segoe UI", scale(21, dpi), 600),
+            font_text: create_font("Segoe UI", scale(17, dpi), 600),
             font_error: create_font("Segoe UI", scale(12, dpi), 400),
         }
     }
@@ -54,6 +65,7 @@ impl OverlayState {
     pub fn cleanup(&mut self) {
         theme::delete_object(self.font_label as _);
         theme::delete_object(self.font_value as _);
+        theme::delete_object(self.font_text as _);
         theme::delete_object(self.font_error as _);
     }
 }
@@ -80,10 +92,30 @@ pub fn register_class() {
 }
 
 pub fn show(app: &mut App, title: &str, value: Option<u8>, error: Option<&str>) {
+    show_content(
+        app,
+        OverlayContent::Level {
+            title: title.to_string(),
+            value,
+            error: error.map(str::to_string),
+        },
+    );
+}
+
+pub fn show_text(app: &mut App, message: &str, error: Option<&str>, accent: bool) {
+    show_content(
+        app,
+        OverlayContent::Text {
+            message: message.to_string(),
+            error: error.map(str::to_string),
+            accent,
+        },
+    );
+}
+
+fn show_content(app: &mut App, content: OverlayContent) {
     if let Some(overlay) = app.overlay.as_mut() {
-        overlay.title = title.to_string();
-        overlay.value = value;
-        overlay.error = error.map(str::to_string);
+        overlay.content = content;
         unsafe {
             KillTimer(overlay.hwnd, TIMER_HIDE);
             SetTimer(overlay.hwnd, TIMER_HIDE, OVERLAY_DURATION_MS, None);
@@ -125,7 +157,7 @@ pub fn show(app: &mut App, title: &str, value: Option<u8>, error: Option<&str>) 
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA);
     }
-    app.overlay = Some(OverlayState::new(hwnd, dpi, title, value, error));
+    app.overlay = Some(OverlayState::new(hwnd, dpi, content));
     with_modal(|| unsafe {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_HIDE, OVERLAY_DURATION_MS, None);
@@ -167,116 +199,199 @@ fn draw(app: &App, hwnd: HWND, hdc: HDC) {
     let left = pad;
     let right = w - pad;
 
-    if let Some(error) = &overlay.error {
-        let title_rect = RECT {
-            left,
-            top: scale(13, overlay.dpi),
-            right,
-            bottom: scale(31, overlay.dpi),
-        };
-        draw_text_left_vcenter(
-            hdc,
+    match &overlay.content {
+        OverlayContent::Text {
+            message,
             error,
-            title_rect,
-            palette.danger,
-            overlay.font_error,
-            true,
-        );
-        let hint_rect = RECT {
-            left,
-            top: scale(35, overlay.dpi),
-            right,
-            bottom: scale(56, overlay.dpi),
-        };
-        draw_text_left_vcenter(
-            hdc,
-            "The display did not accept the change.",
-            hint_rect,
-            palette.overlay_muted,
-            overlay.font_error,
-            true,
-        );
-        return;
-    }
-
-    let title_rect = RECT {
-        left,
-        top: scale(11, overlay.dpi),
-        right: right - scale(80, overlay.dpi),
-        bottom: scale(34, overlay.dpi),
-    };
-    draw_text_left_vcenter(
-        hdc,
-        &overlay.title,
-        title_rect,
-        palette.overlay_muted,
-        overlay.font_label,
-        true,
-    );
-    if let Some(value) = overlay.value {
-        let value_rect = RECT {
-            left: right - scale(120, overlay.dpi),
-            top: scale(7, overlay.dpi),
-            right,
-            bottom: scale(39, overlay.dpi),
-        };
-        draw_text_right_vcenter(
-            hdc,
-            &format!("{value}%"),
-            value_rect,
-            palette.overlay_text,
-            overlay.font_value,
-        );
-        let track = RECT {
-            left,
-            top: scale(52, overlay.dpi),
-            right,
-            bottom: scale(57, overlay.dpi),
-        };
-        let center_y = (track.top + track.bottom) / 2;
-        let radius = (track.bottom - track.top) / 2;
-        fill_round_rect(
-            hdc,
-            RECT {
-                left: track.left,
-                top: center_y - radius,
-                right: track.right,
-                bottom: center_y + radius,
-            },
-            radius,
-            rgb(68, 68, 68),
-        );
-        let fill_w = ((track.right - track.left) as f32 * value.min(100) as f32 / 100.0).round() as i32;
-        if fill_w > 0 {
+            accent,
+        } => {
+            if let Some(error) = error {
+                let title_rect = RECT {
+                    left,
+                    top: scale(13, overlay.dpi),
+                    right,
+                    bottom: scale(31, overlay.dpi),
+                };
+                draw_text_left_vcenter(
+                    hdc,
+                    error,
+                    title_rect,
+                    palette.danger,
+                    overlay.font_error,
+                    true,
+                );
+                let hint_rect = RECT {
+                    left,
+                    top: scale(35, overlay.dpi),
+                    right,
+                    bottom: scale(56, overlay.dpi),
+                };
+                draw_text_left_vcenter(
+                    hdc,
+                    "Night mode was not changed.",
+                    hint_rect,
+                    palette.overlay_muted,
+                    overlay.font_error,
+                    true,
+                );
+                return;
+            }
+            let text_rect = RECT {
+                left,
+                top: scale(12, overlay.dpi),
+                right,
+                bottom: scale(48, overlay.dpi),
+            };
+            draw_text_left_vcenter(
+                hdc,
+                message,
+                text_rect,
+                palette.overlay_text,
+                overlay.font_text,
+                true,
+            );
+            let bar = RECT {
+                left,
+                top: scale(54, overlay.dpi),
+                right,
+                bottom: scale(58, overlay.dpi),
+            };
+            let radius = (bar.bottom - bar.top) / 2;
             fill_round_rect(
                 hdc,
-                RECT {
-                    left: track.left,
-                    top: center_y - radius,
-                    right: (track.left + fill_w).max(track.left + radius * 2).min(track.right),
-                    bottom: center_y + radius,
-                },
+                bar,
                 radius,
-                palette.accent,
+                if *accent {
+                    palette.accent
+                } else {
+                    rgb(68, 68, 68)
+                },
             );
+            let line_y = scale(1, overlay.dpi);
+            draw_line(hdc, left, line_y, right, line_y, rgb(52, 52, 52));
+            return;
         }
-        let knob_x = (track.left + fill_w).clamp(track.left, track.right);
-        fill_circle(hdc, knob_x, center_y, scale(5, overlay.dpi), palette.accent);
-    } else {
-        let body_rect = RECT {
-            left,
-            top: scale(34, overlay.dpi),
-            right,
-            bottom: scale(56, overlay.dpi),
-        };
-        draw_text_left_vcenter(
-            hdc,
-            "Applied to the selected display.",
-            body_rect,
-            palette.overlay_muted,
-            overlay.font_error,
-            true,
-        );
+        OverlayContent::Level {
+            title,
+            value,
+            error,
+        } => {
+            if let Some(error) = error {
+                let title_rect = RECT {
+                    left,
+                    top: scale(13, overlay.dpi),
+                    right,
+                    bottom: scale(31, overlay.dpi),
+                };
+                draw_text_left_vcenter(
+                    hdc,
+                    error,
+                    title_rect,
+                    palette.danger,
+                    overlay.font_error,
+                    true,
+                );
+                let hint_rect = RECT {
+                    left,
+                    top: scale(35, overlay.dpi),
+                    right,
+                    bottom: scale(56, overlay.dpi),
+                };
+                draw_text_left_vcenter(
+                    hdc,
+                    "The display did not accept the change.",
+                    hint_rect,
+                    palette.overlay_muted,
+                    overlay.font_error,
+                    true,
+                );
+                return;
+            }
+
+            let title_rect = RECT {
+                left,
+                top: scale(11, overlay.dpi),
+                right: right - scale(80, overlay.dpi),
+                bottom: scale(34, overlay.dpi),
+            };
+            draw_text_left_vcenter(
+                hdc,
+                title,
+                title_rect,
+                palette.overlay_muted,
+                overlay.font_label,
+                true,
+            );
+            if let Some(value) = *value {
+                let value_rect = RECT {
+                    left: right - scale(120, overlay.dpi),
+                    top: scale(7, overlay.dpi),
+                    right,
+                    bottom: scale(39, overlay.dpi),
+                };
+                draw_text_right_vcenter(
+                    hdc,
+                    &format!("{value}%"),
+                    value_rect,
+                    palette.overlay_text,
+                    overlay.font_value,
+                );
+                let track = RECT {
+                    left,
+                    top: scale(52, overlay.dpi),
+                    right,
+                    bottom: scale(57, overlay.dpi),
+                };
+                let center_y = (track.top + track.bottom) / 2;
+                let radius = (track.bottom - track.top) / 2;
+                fill_round_rect(
+                    hdc,
+                    RECT {
+                        left: track.left,
+                        top: center_y - radius,
+                        right: track.right,
+                        bottom: center_y + radius,
+                    },
+                    radius,
+                    rgb(68, 68, 68),
+                );
+                let fill_w =
+                    ((track.right - track.left) as f32 * value.min(100) as f32 / 100.0).round()
+                        as i32;
+                if fill_w > 0 {
+                    fill_round_rect(
+                        hdc,
+                        RECT {
+                            left: track.left,
+                            top: center_y - radius,
+                            right: (track.left + fill_w)
+                                .max(track.left + radius * 2)
+                                .min(track.right),
+                            bottom: center_y + radius,
+                        },
+                        radius,
+                        palette.accent,
+                    );
+                }
+                let knob_x = (track.left + fill_w).clamp(track.left, track.right);
+                fill_circle(hdc, knob_x, center_y, scale(5, overlay.dpi), palette.accent);
+            } else {
+                let body_rect = RECT {
+                    left,
+                    top: scale(34, overlay.dpi),
+                    right,
+                    bottom: scale(56, overlay.dpi),
+                };
+                draw_text_left_vcenter(
+                    hdc,
+                    "Applied to the selected display.",
+                    body_rect,
+                    palette.overlay_muted,
+                    overlay.font_error,
+                    true,
+                );
+            }
+        }
     }
 
     // Subtle accent line along the top edge for a recognizable Windows-style level pill.

@@ -10,9 +10,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, TBS_HORZ, TBS_NOTICKS};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
-    VK_SPACE,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetParent,
@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{modal_active, with_modal, App};
-use crate::config::{autostart, Hotkey};
+use crate::config::{autostart, Hotkey, HotkeyAction};
 use crate::theme::{
     self, apply_popup_dwm, draw_text_left_vcenter, draw_text_right_vcenter, fill_rect,
     fill_round_rect, stroke_round_rect,
@@ -49,6 +49,33 @@ pub const ID_OVERLAY: usize = 206;
 pub const ID_AUTOSTART: usize = 207;
 pub const ID_RESET: usize = 208;
 pub const ID_CLOSE: usize = 209;
+pub const ID_HOTKEY_WARMER: usize = 210;
+pub const ID_HOTKEY_COOLER: usize = 211;
+pub const ID_HOTKEY_NIGHT_MODE: usize = 212;
+pub const ID_NIGHT_MODE_OFF: usize = 213;
+
+fn action_for_control_id(id: usize) -> Option<HotkeyAction> {
+    match id {
+        ID_HOTKEY_BRIGHTEN => Some(HotkeyAction::Brighten),
+        ID_HOTKEY_DIM => Some(HotkeyAction::Dim),
+        ID_HOTKEY_MONITORS_OFF => Some(HotkeyAction::MonitorsOff),
+        ID_HOTKEY_WARMER => Some(HotkeyAction::Warmer),
+        ID_HOTKEY_COOLER => Some(HotkeyAction::Cooler),
+        ID_HOTKEY_NIGHT_MODE => Some(HotkeyAction::NightModeToggle),
+        _ => None,
+    }
+}
+
+fn control_id_for_action(action: HotkeyAction) -> usize {
+    match action {
+        HotkeyAction::Brighten => ID_HOTKEY_BRIGHTEN,
+        HotkeyAction::Dim => ID_HOTKEY_DIM,
+        HotkeyAction::MonitorsOff => ID_HOTKEY_MONITORS_OFF,
+        HotkeyAction::Warmer => ID_HOTKEY_WARMER,
+        HotkeyAction::Cooler => ID_HOTKEY_COOLER,
+        HotkeyAction::NightModeToggle => ID_HOTKEY_NIGHT_MODE,
+    }
+}
 
 const IDCANCEL: usize = 2;
 const WM_APP: u32 = 0x8000;
@@ -80,12 +107,18 @@ struct SettingsLayout {
     margin: i32,
     card1: RECT,
     card2: RECT,
+    card3: RECT,
     padding: i32,
     track: RECT,
     value: RECT,
     bright_ctl: RECT,
     dim_ctl: RECT,
     off_ctl: RECT,
+    night_status: RECT,
+    night_off_btn: RECT,
+    warmer_ctl: RECT,
+    cooler_ctl: RECT,
+    night_toggle_ctl: RECT,
     restore_cb: RECT,
     overlay_cb: RECT,
     autostart_cb: RECT,
@@ -100,23 +133,30 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
     let padding = scale(18, dpi);
     let card1 = RECT {
         left: margin,
-        top: scale(84, dpi),
+        top: scale(66, dpi),
         right: w - margin,
-        bottom: scale(84, dpi) + scale(278, dpi),
+        bottom: scale(66, dpi) + scale(204, dpi),
     };
     let card2 = RECT {
         left: margin,
-        top: card1.bottom + scale(14, dpi),
+        top: card1.bottom + scale(10, dpi),
         right: w - margin,
-        bottom: card1.bottom + scale(14, dpi) + scale(138, dpi),
+        bottom: card1.bottom + scale(10, dpi) + scale(176, dpi),
     };
-    let control_x = card1.left + scale(172, dpi);
-    let control_w = scale(214, dpi);
+    let card3 = RECT {
+        left: margin,
+        top: card2.bottom + scale(10, dpi),
+        right: w - margin,
+        bottom: card2.bottom + scale(10, dpi) + scale(118, dpi),
+    };
+    let control_x = card1.left + scale(178, dpi);
+    let control_w = scale(218, dpi);
+    let row_h = scale(28, dpi);
     let track = RECT {
         left: control_x,
-        top: card1.top + scale(44, dpi),
-        right: control_x + scale(190, dpi),
-        bottom: card1.top + scale(44, dpi) + scale(32, dpi),
+        top: card1.top + scale(34, dpi),
+        right: control_x + scale(194, dpi),
+        bottom: card1.top + scale(34, dpi) + row_h,
     };
     let value = RECT {
         left: track.right + scale(12, dpi),
@@ -126,30 +166,63 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
     };
     let bright_ctl = RECT {
         left: control_x,
-        top: card1.top + scale(92, dpi),
+        top: card1.top + scale(68, dpi),
         right: control_x + control_w,
-        bottom: card1.top + scale(92, dpi) + scale(34, dpi),
+        bottom: card1.top + scale(68, dpi) + row_h,
     };
     let dim_ctl = RECT {
         left: control_x,
-        top: card1.top + scale(142, dpi),
+        top: card1.top + scale(102, dpi),
         right: control_x + control_w,
-        bottom: card1.top + scale(142, dpi) + scale(34, dpi),
+        bottom: card1.top + scale(102, dpi) + row_h,
     };
     let off_ctl = RECT {
         left: control_x,
-        top: card1.top + scale(192, dpi),
+        top: card1.top + scale(136, dpi),
         right: control_x + control_w,
-        bottom: card1.top + scale(192, dpi) + scale(34, dpi),
+        bottom: card1.top + scale(136, dpi) + row_h,
     };
-    let cb_left = card2.left + padding;
-    let cb_right = card2.right - padding;
+
+    let night_off_w = scale(144, dpi);
+    let night_off_btn = RECT {
+        left: card2.right - padding - night_off_w,
+        top: card2.top + scale(34, dpi),
+        right: card2.right - padding,
+        bottom: card2.top + scale(34, dpi) + row_h,
+    };
+    let night_status = RECT {
+        left: card2.left + padding,
+        top: night_off_btn.top,
+        right: night_off_btn.left - scale(12, dpi),
+        bottom: night_off_btn.bottom,
+    };
+    let warmer_ctl = RECT {
+        left: control_x,
+        top: card2.top + scale(68, dpi),
+        right: control_x + control_w,
+        bottom: card2.top + scale(68, dpi) + row_h,
+    };
+    let cooler_ctl = RECT {
+        left: control_x,
+        top: card2.top + scale(102, dpi),
+        right: control_x + control_w,
+        bottom: card2.top + scale(102, dpi) + row_h,
+    };
+    let night_toggle_ctl = RECT {
+        left: control_x,
+        top: card2.top + scale(136, dpi),
+        right: control_x + control_w,
+        bottom: card2.top + scale(136, dpi) + row_h,
+    };
+
+    let cb_left = card3.left + padding;
+    let cb_right = card3.right - padding;
     let cb_row = |row: i32| -> RECT {
         RECT {
             left: cb_left,
-            top: card2.top + scale(row, dpi),
+            top: card3.top + scale(row, dpi),
             right: cb_right,
-            bottom: card2.top + scale(row, dpi) + scale(24, dpi),
+            bottom: card3.top + scale(row, dpi) + scale(22, dpi),
         }
     };
     let buttons_top = h - scale(46, dpi);
@@ -160,25 +233,31 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
         bottom: buttons_top + scale(32, dpi),
     };
     let reset_btn = RECT {
-        left: close_btn.left - scale(10, dpi) - scale(84, dpi),
+        left: close_btn.left - scale(10, dpi) - scale(96, dpi),
         top: buttons_top,
         right: close_btn.left - scale(10, dpi),
         bottom: buttons_top + scale(32, dpi),
     };
-    let status_top = card2.bottom + scale(12, dpi);
+    let status_top = card3.bottom + scale(8, dpi);
     SettingsLayout {
         margin,
         card1,
         card2,
+        card3,
         padding,
         track,
         value,
         bright_ctl,
         dim_ctl,
         off_ctl,
-        restore_cb: cb_row(40),
-        overlay_cb: cb_row(68),
-        autostart_cb: cb_row(96),
+        night_status,
+        night_off_btn,
+        warmer_ctl,
+        cooler_ctl,
+        night_toggle_ctl,
+        restore_cb: cb_row(34),
+        overlay_cb: cb_row(60),
+        autostart_cb: cb_row(86),
         reset_btn,
         close_btn,
         status_top,
@@ -288,15 +367,20 @@ fn set_checked(button: HWND, checked: bool) {
     }
 }
 
-fn sync_controls(app: &mut App) {
+pub fn sync_controls(app: &mut App) {
     let Some(state) = app.settings.as_ref() else {
         return;
     };
     let hwnd = state.hwnd;
+    let can_turn_off = app.night_mode.can_turn_off();
     unsafe {
         let track = GetDlgItem(hwnd, ID_STEP_TRACK as i32);
         if !track.is_null() {
             SendMessageW(track, TBM_SETPOS, 1, app.config.step.clamp(1, 25) as isize);
+        }
+        let night_off = GetDlgItem(hwnd, ID_NIGHT_MODE_OFF as i32);
+        if !night_off.is_null() {
+            EnableWindow(night_off, if can_turn_off { 1 } else { 0 });
         }
         let restore = GetDlgItem(hwnd, ID_RESTORE as i32);
         set_checked(restore, app.config.restore_brightness);
@@ -354,8 +438,8 @@ pub fn open_settings(app: &mut App) {
         return;
     }
     let dpi = app.dpi;
-    let cw = scale(560, dpi);
-    let ch = scale(638, dpi);
+    let cw = scale(580, dpi);
+    let ch = scale(698, dpi);
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let (outer_w, outer_h) = outer_size(style, 0, cw, ch);
     let work = work_area();
@@ -385,6 +469,7 @@ pub fn open_settings(app: &mut App) {
     apply_popup_dwm(hwnd, false, theme::settings_border());
     let state = SettingsState::new(hwnd, dpi);
     let layout = compute_layout(cw, ch, dpi);
+    let can_turn_off = app.night_mode.can_turn_off();
     with_modal(|| unsafe {
         create_child(
             hwnd,
@@ -398,6 +483,21 @@ pub fn open_settings(app: &mut App) {
         create_hotkey_control(hwnd, ID_HOTKEY_BRIGHTEN, layout.bright_ctl);
         create_hotkey_control(hwnd, ID_HOTKEY_DIM, layout.dim_ctl);
         create_hotkey_control(hwnd, ID_HOTKEY_MONITORS_OFF, layout.off_ctl);
+        let night_off = create_child(
+            hwnd,
+            "BUTTON",
+            "Turn off night mode",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            ID_NIGHT_MODE_OFF,
+            layout.night_off_btn,
+            state.fonts.body,
+        );
+        if !night_off.is_null() {
+            EnableWindow(night_off, if can_turn_off { 1 } else { 0 });
+        }
+        create_hotkey_control(hwnd, ID_HOTKEY_WARMER, layout.warmer_ctl);
+        create_hotkey_control(hwnd, ID_HOTKEY_COOLER, layout.cooler_ctl);
+        create_hotkey_control(hwnd, ID_HOTKEY_NIGHT_MODE, layout.night_toggle_ctl);
         create_child(
             hwnd,
             "BUTTON",
@@ -537,7 +637,8 @@ pub fn invalidate_hotkey_controls(app: &mut App) {
     };
     let hwnd = state.hwnd;
     unsafe {
-        for id in [ID_HOTKEY_BRIGHTEN, ID_HOTKEY_DIM, ID_HOTKEY_MONITORS_OFF] {
+        for action in HotkeyAction::ALL {
+            let id = control_id_for_action(action);
             let control = GetDlgItem(hwnd, id as i32);
             if !control.is_null() {
                 InvalidateRect(control, std::ptr::null(), 1);
@@ -608,9 +709,9 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     // Title and subtitle.
     let title_rect = RECT {
         left: layout.margin,
-        top: scale(14, dpi),
+        top: scale(10, dpi),
         right: w - layout.margin,
-        bottom: scale(44, dpi),
+        bottom: scale(38, dpi),
     };
     draw_text_left_vcenter(hdc, "Twinkle Lite Settings", title_rect, text, state.fonts.title, false);
     let subtitle = if app.scanning && !app.scan_finished_once {
@@ -625,14 +726,14 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     };
     let sub_rect = RECT {
         left: layout.margin,
-        top: scale(46, dpi),
+        top: scale(38, dpi),
         right: w - layout.margin,
-        bottom: scale(68, dpi),
+        bottom: scale(58, dpi),
     };
     draw_text_left_vcenter(hdc, &subtitle, sub_rect, muted, state.fonts.small, true);
 
     // Cards.
-    for rect in [layout.card1, layout.card2] {
+    for rect in [layout.card1, layout.card2, layout.card3] {
         fill_round_rect(hdc, rect, scale(10, dpi), card);
         stroke_round_rect(hdc, rect, scale(10, dpi), border, 1);
     }
@@ -640,9 +741,9 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     // Card 1 heading.
     let heading1 = RECT {
         left: layout.card1.left + layout.padding,
-        top: layout.card1.top + scale(12, dpi),
+        top: layout.card1.top + scale(8, dpi),
         right: layout.card1.right - layout.padding,
-        bottom: layout.card1.top + scale(36, dpi),
+        bottom: layout.card1.top + scale(30, dpi),
     };
     draw_text_left_vcenter(hdc, "Display controls", heading1, text, state.fonts.heading, false);
 
@@ -712,9 +813,9 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     );
     let hint_rect = RECT {
         left: layout.card1.left + layout.padding,
-        top: layout.card1.top + scale(234, dpi),
+        top: layout.card1.top + scale(170, dpi),
         right: layout.card1.right - layout.padding,
-        bottom: layout.card1.top + scale(264, dpi),
+        bottom: layout.card1.top + scale(196, dpi),
     };
     draw_text_left_vcenter(
         hdc,
@@ -725,26 +826,105 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
         true,
     );
 
-    // Card 2 heading.
+    // Card 2: Night mode.
     let heading2 = RECT {
         left: layout.card2.left + layout.padding,
-        top: layout.card2.top + scale(12, dpi),
+        top: layout.card2.top + scale(8, dpi),
         right: layout.card2.right - layout.padding,
-        bottom: layout.card2.top + scale(36, dpi),
+        bottom: layout.card2.top + scale(30, dpi),
     };
-    draw_text_left_vcenter(hdc, "Behavior", heading2, text, state.fonts.heading, false);
+    draw_text_left_vcenter(hdc, "Night mode", heading2, text, state.fonts.heading, false);
 
-    // Status line.
-    let status_text = state
-        .status_override
-        .clone()
-        .unwrap_or_else(|| app.hotkey_status_text());
-    let danger = state.status_override.is_some() || app.hotkey_has_failure();
+    let night_summary = app.night_mode.status_summary(app.config.night_mode_kelvin);
+    let night_color = if app.night_mode.has_restore_error() {
+        theme::settings_danger()
+    } else if app.night_mode.is_active() {
+        theme::settings_accent()
+    } else {
+        muted
+    };
+    draw_text_left_vcenter(
+        hdc,
+        &night_summary,
+        layout.night_status,
+        night_color,
+        if app.night_mode.is_active() || app.night_mode.has_restore_error() {
+            state.fonts.semibold
+        } else {
+            state.fonts.body
+        },
+        true,
+    );
+
+    let warmer_label = RECT {
+        left: label_x,
+        top: layout.warmer_ctl.top,
+        right: layout.warmer_ctl.left - scale(8, dpi),
+        bottom: layout.warmer_ctl.bottom,
+    };
+    draw_text_left_vcenter(
+        hdc,
+        "Warmer shortcut",
+        warmer_label,
+        text,
+        state.fonts.body,
+        false,
+    );
+    let cooler_label = RECT {
+        left: label_x,
+        top: layout.cooler_ctl.top,
+        right: layout.cooler_ctl.left - scale(8, dpi),
+        bottom: layout.cooler_ctl.bottom,
+    };
+    draw_text_left_vcenter(
+        hdc,
+        "Cooler shortcut",
+        cooler_label,
+        text,
+        state.fonts.body,
+        false,
+    );
+    let night_toggle_label = RECT {
+        left: label_x,
+        top: layout.night_toggle_ctl.top,
+        right: layout.night_toggle_ctl.left - scale(8, dpi),
+        bottom: layout.night_toggle_ctl.bottom,
+    };
+    draw_text_left_vcenter(
+        hdc,
+        "Toggle night mode",
+        night_toggle_label,
+        text,
+        state.fonts.body,
+        false,
+    );
+
+    // Card 3 heading.
+    let heading3 = RECT {
+        left: layout.card3.left + layout.padding,
+        top: layout.card3.top + scale(8, dpi),
+        right: layout.card3.right - layout.padding,
+        bottom: layout.card3.top + scale(30, dpi),
+    };
+    draw_text_left_vcenter(hdc, "Behavior", heading3, text, state.fonts.heading, false);
+
+    // Status line (capture errors, night mode errors, and hotkey status).
+    let (status_text, danger) = if let Some(override_text) = &state.status_override {
+        (override_text.clone(), true)
+    } else if let Some(nm_err) = app.night_mode.settings_error() {
+        if app.hotkey_has_failure() {
+            (format!("{nm_err}  ·  {}", app.hotkey_status_text()), true)
+        } else {
+            (nm_err.to_string(), true)
+        }
+    } else {
+        (app.hotkey_status_text(), app.hotkey_has_failure())
+    };
     let status_rect = RECT {
         left: layout.margin,
         top: layout.status_top,
         right: w - layout.margin,
-        bottom: layout.buttons_top - scale(6, dpi),
+        bottom: layout.buttons_top - scale(4, dpi),
     };
     draw_wrapped(
         hdc,
@@ -799,12 +979,7 @@ fn draw_hotkey_control(
     let (text, font, muted) = if capturing {
         ("Press keys...".to_string(), ctl.font, true)
     } else {
-        let hotkey = match ctl.id {
-            ID_HOTKEY_BRIGHTEN => app.config.hotkey_brighten,
-            ID_HOTKEY_DIM => app.config.hotkey_dim,
-            ID_HOTKEY_MONITORS_OFF => app.config.hotkey_monitors_off,
-            _ => None,
-        };
+        let hotkey = action_for_control_id(ctl.id).and_then(|action| app.config.hotkey(action));
         match hotkey {
             Some(hotkey) => (hotkey.display(), ctl.font, false),
             None => ("Not set".to_string(), ctl.font, true),
@@ -867,12 +1042,10 @@ fn read_modifiers() -> u32 {
 }
 
 fn assign_hotkey(app: &mut App, id: usize, value: Option<Hotkey>) {
-    match id {
-        ID_HOTKEY_BRIGHTEN => app.config.hotkey_brighten = value,
-        ID_HOTKEY_DIM => app.config.hotkey_dim = value,
-        ID_HOTKEY_MONITORS_OFF => app.config.hotkey_monitors_off = value,
-        _ => return,
-    }
+    let Some(action) = action_for_control_id(id) else {
+        return;
+    };
+    app.config.set_hotkey(action, value);
     app.schedule_save();
     app.end_hotkey_capture(true);
 }
@@ -897,15 +1070,13 @@ fn handle_capture_key(app: &mut App, ctl: &HotkeyCtl, vk: u32) {
         ));
         return;
     }
+    let Some(current_action) = action_for_control_id(ctl.id) else {
+        return;
+    };
     let new_hotkey = Hotkey::new(mods, vk);
-    let others = [
-        (ID_HOTKEY_BRIGHTEN, app.config.hotkey_brighten),
-        (ID_HOTKEY_DIM, app.config.hotkey_dim),
-        (ID_HOTKEY_MONITORS_OFF, app.config.hotkey_monitors_off),
-    ];
-    if others
+    if HotkeyAction::ALL
         .into_iter()
-        .any(|(id, existing)| id != ctl.id && existing == Some(new_hotkey))
+        .any(|action| action != current_action && app.config.hotkey(action) == Some(new_hotkey))
     {
         app.set_status_override(Some(
             "That shortcut is already assigned to another action.",
@@ -990,10 +1161,7 @@ pub unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPA
             }
             WM_HOTKEY_BEGIN => {
                 let id = wparam;
-                if id == ID_HOTKEY_BRIGHTEN
-                    || id == ID_HOTKEY_DIM
-                    || id == ID_HOTKEY_MONITORS_OFF
-                {
+                if action_for_control_id(id).is_some() {
                     app.begin_hotkey_capture(id);
                 }
                 0
@@ -1004,9 +1172,14 @@ pub unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPA
                     app.close_settings();
                     return 0;
                 }
+                if action_for_control_id(id).is_some() {
+                    app.begin_hotkey_capture(id);
+                    return 0;
+                }
                 match id {
-                    ID_HOTKEY_BRIGHTEN | ID_HOTKEY_DIM | ID_HOTKEY_MONITORS_OFF => {
-                        app.begin_hotkey_capture(id);
+                    ID_NIGHT_MODE_OFF => {
+                        app.turn_off_night_mode(false);
+                        sync_controls(app);
                     }
                     ID_RESET => {
                         let was_capturing = app
@@ -1014,6 +1187,8 @@ pub unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPA
                             .as_ref()
                             .and_then(|state| state.capturing_id)
                             .is_some();
+                        app.turn_off_night_mode(false);
+                        app.night_mode.clear_transient_error();
                         app.config.reset_general();
                         if was_capturing {
                             app.end_hotkey_capture(false);

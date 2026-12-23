@@ -4,13 +4,15 @@ A tiny native Windows tray app for DDC/CI monitor brightness and contrast, built
 as a low-memory replacement for Twinkle Tray. One Rust/raw-Win32 process with no
 web view, no GUI toolkit and no idle polling.
 
-- Release binary: `target/release/twinkle-lite.exe` (about 354 KB)
-- Verified idle memory: **3.02 MB working set / 3.51 MB private** (one process)
+- Release binary: `target/release/twinkle-lite.exe` (about 375 KB)
+- Verified idle memory: **0.29 MB working set / 2.73 MB private** (one process;
+  3.98 MB working set / 3.02 MB private while night mode is active)
 - Verified against original Twinkle Tray: **360.28 MB working set / 308.95 MB private**
-  across 4 running processes at measurement time — about **99% less working set**
-  and **98.9% less private memory**
-- Zero idle CPU over a 30-second soak (CPU time delta 0.000 s)
-- `cargo test`: 16/16 pass; release build has 0 warnings
+  across 4 running processes at measurement time — over **99% less working set**
+  and **99% less private memory**
+- Zero idle CPU over a 30-second soak (CPU time delta 0.000 s, both idle and
+  with night mode active)
+- `cargo test`: 28/28 pass; release build has 0 warnings
 
 ## Features
 
@@ -24,10 +26,16 @@ web view, no GUI toolkit and no idle polling.
   a short on-screen level overlay, plus an optional `Turn off shortcut` (unassigned
   by default) that puts all displays to sleep via Windows `SC_MONITORPOWER`. Step
   size is configurable from 1 to 25.
-- Native Settings window: step trackbar, hotkey rebinding (Esc cancels,
-  Delete/Backspace clears), restore-brightness checkbox, overlay checkbox,
-  Start with Windows checkbox, Reset defaults, Close. Hotkey conflicts and
-  invalid bindings are shown in red without crashing.
+- Manual desktop-wide **Night mode** warmth filter (`2500–6500 K` in `250 K` steps)
+  using the Windows Magnification API color matrix, loaded on demand and released
+  when off. Starts off on every launch. Three optional shortcuts (`Warmer`,
+  `Cooler`, `Toggle night mode`, all unassigned by default) plus a Settings status
+  line and `Turn off night mode` button.
+- Native Settings window: step trackbar, hotkey rebinding for all six actions
+  (Esc cancels, Delete/Backspace clears), night mode status and off button,
+  restore-brightness checkbox, overlay checkbox, Start with Windows checkbox,
+  Reset defaults, Close. Hotkey conflicts, invalid bindings, and night mode errors
+  are shown in red without crashing.
 - Saved brightness per stable display ID. Restores on launch/reconnect when
   enabled.
 - Twinkle Tray-style command-line interface, forwarded to the running single
@@ -53,6 +61,44 @@ No installer is included. Run the release exe directly, or enable
 
 Start with no arguments to run in the tray. `--minimized` is the same without
 opening windows. `--Show` opens the brightness panel; `--Settings` opens Settings.
+
+### Night mode
+
+Night mode gives all connected displays one manual warmth control with no
+schedules, location access, ambient sensing, or background polling.
+
+1. Open **Settings...** from the tray menu (or run `twinkle-lite.exe --Settings`).
+2. Assign shortcuts under **Night mode** (all three start unassigned so upgrades
+   never claim existing key combinations). Suggested bindings:
+   - **Warmer shortcut**: `Ctrl+Alt+Left` — lowers the target by 250 K (from Off,
+     starts at `6250 K`; clamps at `2500 K`).
+   - **Cooler shortcut**: `Ctrl+Alt+Right` — raises the target by 250 K (at
+     `6500 K`, turns the filter off; from Off, does nothing).
+   - **Toggle night mode**: `Ctrl+Alt+N` — switches between Off and the last
+     remembered warm target (initially `4000 K`).
+
+Example sequence: toggle night mode on (`4000 K`), press Warmer twice (`3750 K`,
+then `3500 K`), toggle off (`Night mode off`), and toggle back on to return to
+`3500 K`. `6500 K` represents unfiltered desktop color and turns the filter off
+without overwriting the remembered warm target. When the overlay is enabled,
+night mode displays `Night mode · 3500 K` or `Night mode off` without a brightness
+percentage.
+
+- **Approximate Kelvin semantics**: Kelvin values are approximate visual targets
+  applied to the desktop image via a 5×5 Magnification color matrix derived from
+  the unfiltered baseline. Monitor hardware white points, brightness, and contrast
+  are left untouched, and different panels may look slightly different at the same
+  target. Independent per-monitor temperatures are not included.
+- **Other color filters**: Before writing, Twinkle Lite reads the current
+  Magnification color matrix and leaves any existing Magnification color filter
+  untouched, reporting the conflict instead. Twinkle Lite never disables Windows
+  Night light or f.lux; running another gamma/ICC/Night light filter at the same
+  time can stack visually.
+- **Recovery**: Click **Turn off night mode** in Settings (or reset defaults or
+  exit Twinkle Lite) to restore desktop colors even if a shortcut fails. In
+  Windows 11 testing, exiting normally restored the exact baseline matrix, and
+  forced process termination also caused Windows to automatically clear the
+  Magnification color effect back to identity.
 
 ### Command-line reference
 
@@ -111,6 +157,10 @@ Step=10
 HotkeyBrighten=Ctrl+Alt+Up
 HotkeyDim=Ctrl+Alt+Down
 HotkeyMonitorsOff=
+NightModeKelvin=4000
+HotkeyWarmer=
+HotkeyCooler=
+HotkeyNightMode=
 RestoreBrightness=1
 ShowOverlay=1
 ```
@@ -130,20 +180,44 @@ working set / 386.5 MB private, so the comparison is still very conservative).
 | State | Processes | Working set | Private bytes | Handles | Threads | CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Twinkle Tray (original, idle) | 4 | 360.28 MB | 308.95 MB | 2738 | 131 | 0.016 s / 5 s (~0.32% of one core) |
-| Twinkle Lite idle, 30 s soak | 1 | 3.02 MB | 3.51 MB | 214 | 5 | 0.000 s / 30 s (0%) |
+| Twinkle Lite idle (night mode off, 30 s soak) | 1 | 0.29 MB | 2.73 MB | 166 | 4 | 0.000 s / 30 s (0%) |
+| Twinkle Lite night mode active (4000 K, 10 s soak) | 1 | 3.98 MB | 3.02 MB | 178 | 6 | 0.000 s / 10 s (0%) |
+| Twinkle Lite after night mode off + trim (5 s soak) | 1 | 0.20 MB | 2.79 MB | 166 | 6 | 0.000 s / 5 s (0%) |
 | Twinkle Lite panel open | 1 | 6.55 MB | 3.51 MB | 214 | 5 | 0 / 2 s |
 | Twinkle Lite Settings open | 1 | 5.72 MB | 3.51 MB | 214 | 5 | 0 / 2 s |
 | Twinkle Lite closed, after trim | 1 | 1.09 MB | 3.51 MB | 214 | 5 | 0 / 2 s |
 
-Idle working set is about 119× lower than the original; private bytes are about
-88× lower. Immediately after startup/trim the working set was observed as low as
-0.18–0.7 MB; it settles around 1–3 MB when touched by measurement tooling.
+Idle working set is well over 100× lower than the original; private bytes are over
+100× lower. `Magnification.dll` is loaded on demand when night mode is activated
+and unloaded on `MagUninitialize` when turned off, returning handles and working
+set back to idle baseline.
 
 ### Functional checks
 
-- `cargo test`: 16/16 pass (hotkey parse/format, bare-navigation-key rejection,
-  INI round-trip/tolerance, percentage scaling, CLI parser/errors and
-  `--Offset` bounds).
+- `cargo test`: 28/28 pass (hotkey parse/format, bare-navigation-key rejection,
+  INI round-trip/tolerance/old-INI compatibility, percentage scaling, CLI
+  parser/errors and `--Offset` bounds, night mode Kelvin bounds/rounding,
+  monotonicity/matrix invariants, zero-drift cycles, fake-backend conflict,
+  takeover, external clear, failed write, and retryable restore tests).
+- Night mode on live Windows 11 desktop (standard-user x64, 3 LG UltraGear
+  displays):
+  - Verified `MagInitialize`, `MagGetFullscreenColorEffect`,
+    `MagSetFullscreenColorEffect`, exact readback (`maxDiff = 0`), baseline
+    restoration, `MagUninitialize`, and dynamic `Magnification.dll` load/unload
+    across repeated cycles.
+  - Verified forced termination (`TerminateProcess` / crash test): Windows
+    automatically cleared the Magnification color effect back to identity.
+  - Verified full example sequence (`Toggle` 4000 K → `Warmer` × 2 to 3500 K →
+    `NightModeKelvin=3500` saved → `Toggle` off restores exact identity and
+    unloads `Magnification.dll` → `Toggle` back on returns to 3500 K), `Warmer`
+    from Off (`6250 K`), `Cooler` at `6500 K` turns off, `Cooler` from Off is a
+    no-op, clamp at `2500 K`, overlay text rendering (`Night mode · 3500 K`, no
+    `%`, suppressed when `ShowOverlay=0`), Settings `Turn off night mode` button
+    and `Reset defaults`, duplicate shortcut rejection across all 6 actions,
+    closing Settings during capture, `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST`
+    recheck, external Magnification conflict left untouched, `--Quit` while active
+    restores identity, relaunch starts Off, and DDC/CI brightness/contrast
+    remained unchanged on all three monitors.
 - CLI on real hardware: `--List`, `--Set`, `--Offset` (positive and negative,
   ±30 allowed, ±31 rejected), `--All`, `--MonitorID` (path substring, short
   device, ambiguous rejection), `--VCP` brightness and contrast, `--Overlay`,
@@ -193,7 +267,8 @@ Idle working set is about 119× lower than the original; private bytes are about
   taskbar, the work area changes while the taskbar is shown, so the panel can
   shift slightly; it repositions on the next data/refresh event.
 - Not covered by automated tests: physical tray icon mouse click, physical
-  monitor unplug/reconnect, suspend/resume, and light-theme visual rendering.
+  monitor unplug/reconnect, real OS suspend/resume, HDR displays, full-screen
+  exclusive games, and light-theme visual rendering.
 - Out of scope for v1: schedules, per-app profiles, monitor rename/reorder UI,
   gamma dimming, localization, installer, auto-update, and UIA
   accessibility peers.
@@ -208,6 +283,7 @@ Idle working set is about 119× lower than the original; private bytes are about
 | `src/settings_ui.rs` | native Settings window and hotkey capture control |
 | `src/overlay.rs` | on-screen level overlay |
 | `src/monitor.rs` | display enumeration and dxva2 DDC/CI access |
+| `src/night_mode.rs` | manual desktop warmth filter (Magnification API color matrix) |
 | `src/worker.rs` | DDC worker thread and event queue |
 | `src/config.rs` | settings, INI persistence, hotkey model, autostart |
 | `src/cli.rs` | CLI parser, reply protocol, help text |

@@ -29,16 +29,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::cli::{self, CliOp, Parsed, Selector};
-use crate::config::{autostart, Settings};
+use crate::config::{autostart, HotkeyAction, Settings};
 use crate::flyout;
 use crate::monitor::MonitorInfo;
+use crate::night_mode::{
+    format_overlay_active, ActionOutcome, NightModeController, OVERLAY_OFF_TEXT,
+};
 use crate::overlay;
 use crate::settings_ui;
 use crate::theme::is_dark_mode;
 use crate::win::{loword, wide, WM_TRAYICON, WM_WORKER_EVENT};
-use crate::worker::{
-    CliReply, Command, Event, Source, HOTKEY_BRIGHTEN_ID, HOTKEY_DIM_ID, HOTKEY_MONITORS_OFF_ID,
-};
+use crate::worker::{CliReply, Command, Event, Source};
 
 // Local message and command constants (kept explicit so old and new SDK headers agree).
 const WM_NCCREATE: u32 = 0x0081;
@@ -154,8 +155,9 @@ pub struct App {
     pub flyout: Option<flyout::FlyoutState>,
     pub settings: Option<settings_ui::SettingsState>,
     pub overlay: Option<overlay::OverlayState>,
-    pub hotkey_status: [HotkeyStatus; 3],
-    pub hotkey_error: [Option<String>; 3],
+    pub night_mode: NightModeController,
+    pub hotkey_status: [HotkeyStatus; HotkeyAction::COUNT],
+    pub hotkey_error: [Option<String>; HotkeyAction::COUNT],
     pending_cli: VecDeque<PendingCli>,
     config_dirty: bool,
     save_timer: bool,
@@ -207,12 +209,9 @@ impl App {
             flyout: None,
             settings: None,
             overlay: None,
-            hotkey_status: [
-                HotkeyStatus::Disabled,
-                HotkeyStatus::Disabled,
-                HotkeyStatus::Disabled,
-            ],
-            hotkey_error: [None, None, None],
+            night_mode: NightModeController::default(),
+            hotkey_status: [HotkeyStatus::Disabled; HotkeyAction::COUNT],
+            hotkey_error: std::array::from_fn(|_| None),
             pending_cli: VecDeque::new(),
             config_dirty: false,
             save_timer: false,
@@ -476,6 +475,7 @@ impl App {
     /// host window procedure through a nested DestroyWindow dispatch.
     pub fn request_exit(&mut self) {
         self.unregister_hotkeys();
+        self.night_mode.shutdown_restore();
         self.remove_tray_icon();
         self.save_config_now();
         let hwnd = self.hwnd;
@@ -542,28 +542,29 @@ impl App {
 
     pub fn unregister_hotkeys(&mut self) {
         unsafe {
-            UnregisterHotKey(self.hwnd, HOTKEY_BRIGHTEN_ID);
-            UnregisterHotKey(self.hwnd, HOTKEY_DIM_ID);
-            UnregisterHotKey(self.hwnd, HOTKEY_MONITORS_OFF_ID);
+            for action in HotkeyAction::ALL {
+                UnregisterHotKey(self.hwnd, action.hotkey_id());
+            }
         }
     }
 
     pub fn register_hotkeys(&mut self) {
         self.unregister_hotkeys();
-        let entries = [
-            (HOTKEY_BRIGHTEN_ID, self.config.hotkey_brighten),
-            (HOTKEY_DIM_ID, self.config.hotkey_dim),
-            (HOTKEY_MONITORS_OFF_ID, self.config.hotkey_monitors_off),
-        ];
-        for (index, (id, hotkey)) in entries.into_iter().enumerate() {
-            match hotkey {
+        for action in HotkeyAction::ALL {
+            let index = action.index();
+            match self.config.hotkey(action) {
                 None => {
                     self.hotkey_status[index] = HotkeyStatus::Disabled;
                     self.hotkey_error[index] = None;
                 }
                 Some(hotkey) => {
                     let ok = unsafe {
-                        RegisterHotKey(self.hwnd, id, hotkey.mods | MOD_NOREPEAT, hotkey.vk)
+                        RegisterHotKey(
+                            self.hwnd,
+                            action.hotkey_id(),
+                            hotkey.mods | MOD_NOREPEAT,
+                            hotkey.vk,
+                        )
                     } != 0;
                     if ok {
                         self.hotkey_status[index] = HotkeyStatus::Active;
@@ -571,7 +572,8 @@ impl App {
                     } else {
                         let code = unsafe { GetLastError() };
                         self.hotkey_status[index] = HotkeyStatus::Failed;
-                        self.hotkey_error[index] = Some(format!("in use or not allowed, error {code}"));
+                        self.hotkey_error[index] =
+                            Some(format!("in use or not allowed, error {code}"));
                     }
                 }
             }
@@ -581,15 +583,12 @@ impl App {
 
     pub fn hotkey_status_text(&self) -> String {
         let mut parts = Vec::new();
-        let items = [
-            ("Brighten", self.config.hotkey_brighten, 0usize),
-            ("Dim", self.config.hotkey_dim, 1usize),
-            ("Turn off", self.config.hotkey_monitors_off, 2usize),
-        ];
-        for (label, hotkey, index) in items {
-            let Some(hotkey) = hotkey else {
+        for action in HotkeyAction::ALL {
+            let Some(hotkey) = self.config.hotkey(action) else {
                 continue;
             };
+            let index = action.index();
+            let label = action.status_label();
             match self.hotkey_status[index] {
                 HotkeyStatus::Active => parts.push(format!("{label}: {}", hotkey.display())),
                 HotkeyStatus::Disabled => {}
@@ -612,6 +611,73 @@ impl App {
         self.hotkey_status
             .iter()
             .any(|status| *status == HotkeyStatus::Failed)
+    }
+
+    // ---------- Night mode ----------
+
+    pub fn turn_off_night_mode(&mut self, from_hotkey: bool) {
+        let outcome = self.night_mode.turn_off();
+        self.apply_night_mode_outcome(outcome, from_hotkey);
+    }
+
+    fn trigger_night_mode_hotkey(&mut self, action: HotkeyAction) {
+        let outcome = match action {
+            HotkeyAction::Warmer => self.night_mode.warmer(),
+            HotkeyAction::Cooler => self.night_mode.cooler(),
+            HotkeyAction::NightModeToggle => self.night_mode.toggle(self.config.night_mode_kelvin),
+            _ => return,
+        };
+        self.apply_night_mode_outcome(outcome, true);
+    }
+
+    fn apply_night_mode_outcome(&mut self, outcome: ActionOutcome, from_hotkey: bool) {
+        match outcome {
+            ActionOutcome::NoOp => {}
+            ActionOutcome::Active {
+                kelvin,
+                save_kelvin,
+            } => {
+                if save_kelvin && self.config.night_mode_kelvin != kelvin {
+                    self.config.night_mode_kelvin = kelvin;
+                    self.schedule_save();
+                }
+                if self.settings.is_some() {
+                    settings_ui::sync_controls(self);
+                }
+                if from_hotkey && self.config.show_overlay {
+                    overlay::show_text(self, &format_overlay_active(kelvin), None, true);
+                }
+            }
+            ActionOutcome::Off => {
+                if self.settings.is_some() {
+                    settings_ui::sync_controls(self);
+                }
+                self.trim_working_set_soon();
+                if from_hotkey && self.config.show_overlay {
+                    overlay::show_text(self, OVERLAY_OFF_TEXT, None, false);
+                }
+            }
+            ActionOutcome::Error(error) => {
+                if self.settings.is_some() {
+                    settings_ui::sync_controls(self);
+                }
+                if !self.night_mode.is_active() {
+                    self.trim_working_set_soon();
+                }
+                if from_hotkey {
+                    overlay::show_text(self, "Night mode", Some(&error), false);
+                }
+            }
+        }
+    }
+
+    fn recheck_night_mode(&mut self) {
+        if self.night_mode.recheck_ownership() {
+            if self.settings.is_some() {
+                settings_ui::sync_controls(self);
+            }
+            self.trim_working_set_soon();
+        }
     }
 
     fn schedule_monitors_off(&mut self, wait_keys: bool) {
@@ -667,21 +733,31 @@ impl App {
     }
 
     fn trigger_hotkey(&mut self, id: i32) {
-        if id == HOTKEY_MONITORS_OFF_ID {
-            self.schedule_monitors_off(true);
+        let Some(action) = HotkeyAction::from_hotkey_id(id) else {
             return;
-        }
-        let delta = match id {
-            HOTKEY_BRIGHTEN_ID => self.config.step as i32,
-            HOTKEY_DIM_ID => -(self.config.step as i32),
-            _ => return,
         };
-        self.send_command(Command::AdjustBrightness {
-            ids: None,
-            delta,
-            source: Source::Hotkey,
-            response: None,
-        });
+        match action {
+            HotkeyAction::MonitorsOff => self.schedule_monitors_off(true),
+            HotkeyAction::Brighten => {
+                self.send_command(Command::AdjustBrightness {
+                    ids: None,
+                    delta: self.config.step as i32,
+                    source: Source::Hotkey,
+                    response: None,
+                });
+            }
+            HotkeyAction::Dim => {
+                self.send_command(Command::AdjustBrightness {
+                    ids: None,
+                    delta: -(self.config.step as i32),
+                    source: Source::Hotkey,
+                    response: None,
+                });
+            }
+            HotkeyAction::Warmer | HotkeyAction::Cooler | HotkeyAction::NightModeToggle => {
+                self.trigger_night_mode_hotkey(action);
+            }
+        }
     }
 
     // ---------- CLI handling ----------
@@ -1138,11 +1214,13 @@ impl App {
                 0
             }
             WM_DISPLAYCHANGE => {
+                self.recheck_night_mode();
                 self.schedule_rescan();
                 0
             }
             WM_POWERBROADCAST => {
                 if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                    self.recheck_night_mode();
                     self.schedule_rescan();
                 }
                 1
@@ -1156,6 +1234,9 @@ impl App {
                 1
             }
             WM_ENDSESSION => {
+                if wparam != 0 {
+                    self.night_mode.shutdown_restore();
+                }
                 self.save_config_now();
                 0
             }
@@ -1164,6 +1245,7 @@ impl App {
                 0
             }
             WM_DESTROY => {
+                self.night_mode.shutdown_restore();
                 self.remove_tray_icon();
                 self.save_config_now();
                 unsafe {
@@ -1177,6 +1259,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.unregister_hotkeys();
+        self.night_mode.shutdown_restore();
         self.save_config_now();
         if self.save_timer {
             unsafe {

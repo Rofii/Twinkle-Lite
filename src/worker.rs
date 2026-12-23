@@ -14,6 +14,9 @@ use crate::win::WM_WORKER_EVENT;
 pub const HOTKEY_BRIGHTEN_ID: i32 = 1;
 pub const HOTKEY_DIM_ID: i32 = 2;
 pub const HOTKEY_MONITORS_OFF_ID: i32 = 3;
+pub const HOTKEY_WARMER_ID: i32 = 4;
+pub const HOTKEY_COOLER_ID: i32 = 5;
+pub const HOTKEY_NIGHT_MODE_ID: i32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {

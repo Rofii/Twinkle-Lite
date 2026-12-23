@@ -15,11 +15,75 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
+use crate::night_mode;
 use crate::win::{app_data_dir, wide};
+use crate::worker::{
+    HOTKEY_BRIGHTEN_ID, HOTKEY_COOLER_ID, HOTKEY_DIM_ID, HOTKEY_MONITORS_OFF_ID,
+    HOTKEY_NIGHT_MODE_ID, HOTKEY_WARMER_ID,
+};
 
 pub const CONFIG_FILE: &str = "settings.ini";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "TwinkleLite";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HotkeyAction {
+    Brighten,
+    Dim,
+    MonitorsOff,
+    Warmer,
+    Cooler,
+    NightModeToggle,
+}
+
+impl HotkeyAction {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Brighten,
+        Self::Dim,
+        Self::MonitorsOff,
+        Self::Warmer,
+        Self::Cooler,
+        Self::NightModeToggle,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Brighten => 0,
+            Self::Dim => 1,
+            Self::MonitorsOff => 2,
+            Self::Warmer => 3,
+            Self::Cooler => 4,
+            Self::NightModeToggle => 5,
+        }
+    }
+
+    pub const fn hotkey_id(self) -> i32 {
+        match self {
+            Self::Brighten => HOTKEY_BRIGHTEN_ID,
+            Self::Dim => HOTKEY_DIM_ID,
+            Self::MonitorsOff => HOTKEY_MONITORS_OFF_ID,
+            Self::Warmer => HOTKEY_WARMER_ID,
+            Self::Cooler => HOTKEY_COOLER_ID,
+            Self::NightModeToggle => HOTKEY_NIGHT_MODE_ID,
+        }
+    }
+
+    pub fn from_hotkey_id(id: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.hotkey_id() == id)
+    }
+
+    pub const fn status_label(self) -> &'static str {
+        match self {
+            Self::Brighten => "Brighten",
+            Self::Dim => "Dim",
+            Self::MonitorsOff => "Turn off",
+            Self::Warmer => "Warmer",
+            Self::Cooler => "Cooler",
+            Self::NightModeToggle => "Night mode",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Hotkey {
@@ -222,6 +286,10 @@ pub struct Settings {
     pub hotkey_brighten: Option<Hotkey>,
     pub hotkey_dim: Option<Hotkey>,
     pub hotkey_monitors_off: Option<Hotkey>,
+    pub night_mode_kelvin: u16,
+    pub hotkey_warmer: Option<Hotkey>,
+    pub hotkey_cooler: Option<Hotkey>,
+    pub hotkey_night_mode: Option<Hotkey>,
     pub restore_brightness: bool,
     pub show_overlay: bool,
     pub displays: BTreeMap<String, DisplayPref>,
@@ -234,6 +302,10 @@ impl Default for Settings {
             hotkey_brighten: Some(Hotkey::default_brighten()),
             hotkey_dim: Some(Hotkey::default_dim()),
             hotkey_monitors_off: None,
+            night_mode_kelvin: night_mode::DEFAULT_KELVIN,
+            hotkey_warmer: None,
+            hotkey_cooler: None,
+            hotkey_night_mode: None,
             restore_brightness: true,
             show_overlay: true,
             displays: BTreeMap::new(),
@@ -242,6 +314,28 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn hotkey(&self, action: HotkeyAction) -> Option<Hotkey> {
+        match action {
+            HotkeyAction::Brighten => self.hotkey_brighten,
+            HotkeyAction::Dim => self.hotkey_dim,
+            HotkeyAction::MonitorsOff => self.hotkey_monitors_off,
+            HotkeyAction::Warmer => self.hotkey_warmer,
+            HotkeyAction::Cooler => self.hotkey_cooler,
+            HotkeyAction::NightModeToggle => self.hotkey_night_mode,
+        }
+    }
+
+    pub fn set_hotkey(&mut self, action: HotkeyAction, value: Option<Hotkey>) {
+        match action {
+            HotkeyAction::Brighten => self.hotkey_brighten = value,
+            HotkeyAction::Dim => self.hotkey_dim = value,
+            HotkeyAction::MonitorsOff => self.hotkey_monitors_off = value,
+            HotkeyAction::Warmer => self.hotkey_warmer = value,
+            HotkeyAction::Cooler => self.hotkey_cooler = value,
+            HotkeyAction::NightModeToggle => self.hotkey_night_mode = value,
+        }
+    }
+
     pub fn reset_general(&mut self) {
         let displays = std::mem::take(&mut self.displays);
         *self = Self::default();
@@ -286,6 +380,24 @@ impl Settings {
         out.push_str(&format!(
             "HotkeyMonitorsOff={}\r\n",
             self.hotkey_monitors_off
+                .map(|h| h.display())
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "NightModeKelvin={}\r\n",
+            night_mode::normalize_saved_kelvin(self.night_mode_kelvin)
+        ));
+        out.push_str(&format!(
+            "HotkeyWarmer={}\r\n",
+            self.hotkey_warmer.map(|h| h.display()).unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "HotkeyCooler={}\r\n",
+            self.hotkey_cooler.map(|h| h.display()).unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "HotkeyNightMode={}\r\n",
+            self.hotkey_night_mode
                 .map(|h| h.display())
                 .unwrap_or_default()
         ));
@@ -351,6 +463,27 @@ impl Settings {
                     "HotkeyMonitorsOff" => match Hotkey::parse(value) {
                         Some(parsed) => settings.hotkey_monitors_off = parsed,
                         None => eprintln!("Ignoring invalid HotkeyMonitorsOff value: {value}"),
+                    },
+                    "NightModeKelvin" => {
+                        if let Ok(kelvin) = value.parse::<u32>() {
+                            settings.night_mode_kelvin = night_mode::normalize_saved_kelvin(
+                                kelvin.min(u16::MAX as u32) as u16,
+                            );
+                        } else {
+                            settings.night_mode_kelvin = night_mode::DEFAULT_KELVIN;
+                        }
+                    }
+                    "HotkeyWarmer" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_warmer = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyWarmer value: {value}"),
+                    },
+                    "HotkeyCooler" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_cooler = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyCooler value: {value}"),
+                    },
+                    "HotkeyNightMode" => match Hotkey::parse(value) {
+                        Some(parsed) => settings.hotkey_night_mode = parsed,
+                        None => eprintln!("Ignoring invalid HotkeyNightMode value: {value}"),
                     },
                     "RestoreBrightness" => {
                         settings.restore_brightness = parse_bool(value).unwrap_or(settings.restore_brightness);
@@ -591,5 +724,65 @@ Foo=Bar
         let parsed = Hotkey::parse("F9").unwrap().unwrap();
         assert_eq!(parsed.display(), "F9");
         assert_eq!(parsed.mods, 0);
+    }
+
+    #[test]
+    fn old_ini_defaults_night_mode_fields() {
+        let old_ini = "\
+[General]
+Step=10
+HotkeyBrighten=Ctrl+Alt+Up
+HotkeyDim=Ctrl+Alt+Down
+HotkeyMonitorsOff=
+RestoreBrightness=1
+ShowOverlay=1
+";
+        let s = Settings::from_ini(old_ini);
+        assert_eq!(s.night_mode_kelvin, 4000);
+        assert_eq!(s.hotkey_warmer, None);
+        assert_eq!(s.hotkey_cooler, None);
+        assert_eq!(s.hotkey_night_mode, None);
+    }
+
+    #[test]
+    fn night_mode_ini_round_trip_clamping_and_reset() {
+        let mut settings = Settings::default();
+        settings.night_mode_kelvin = 3500;
+        settings.hotkey_warmer = Some(Hotkey::parse("Ctrl+Alt+Left").unwrap().unwrap());
+        settings.hotkey_cooler = Some(Hotkey::parse("Ctrl+Alt+Right").unwrap().unwrap());
+        settings.hotkey_night_mode = Some(Hotkey::parse("Ctrl+Alt+N").unwrap().unwrap());
+        settings.displays.insert(
+            "id-keep".into(),
+            DisplayPref {
+                name: Some("Main".into()),
+                brightness: Some(30),
+            },
+        );
+        let text = settings.to_ini();
+        let loaded = Settings::from_ini(&text);
+        assert_eq!(loaded, settings);
+
+        // Invalid and out-of-range temperatures.
+        let malformed = "[General]\r\nNightModeKelvin=warm\r\nHotkeyWarmer=BadKey\r\n";
+        let s = Settings::from_ini(malformed);
+        assert_eq!(s.night_mode_kelvin, 4000);
+        assert_eq!(s.hotkey_warmer, None);
+
+        let low = Settings::from_ini("[General]\r\nNightModeKelvin=1000\r\n");
+        assert_eq!(low.night_mode_kelvin, 2500);
+
+        let high = Settings::from_ini("[General]\r\nNightModeKelvin=6500\r\n");
+        assert_eq!(high.night_mode_kelvin, 6250);
+
+        let unaligned = Settings::from_ini("[General]\r\nNightModeKelvin=3900\r\n");
+        assert_eq!(unaligned.night_mode_kelvin, 4000);
+
+        // Reset defaults resets night mode settings while preserving displays.
+        settings.reset_general();
+        assert_eq!(settings.night_mode_kelvin, 4000);
+        assert_eq!(settings.hotkey_warmer, None);
+        assert_eq!(settings.hotkey_cooler, None);
+        assert_eq!(settings.hotkey_night_mode, None);
+        assert_eq!(settings.displays["id-keep"].brightness, Some(30));
     }
 }
