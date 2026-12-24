@@ -49,5 +49,4 @@ the user's config and registry.
 - **Out of scope for v1** (do not build unless explicitly asked): schedules,
   sunset/location automation, independent per-monitor night mode temperatures,
   per-app profiles, monitor rename/reorder UI, gamma dimming, localization,
-  installer/MSIX packaging, code signing, auto-update, and UIA accessibility
-  peers.
+  MSIX packaging, code signing, auto-update, and UIA accessibility peers.

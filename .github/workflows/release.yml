@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. v1.0.0; must match Cargo.toml)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Draft Release (Windows x64)
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag '$tag' must match vMAJOR.MINOR.PATCH (e.g. v1.0.0)."
+          }
+          $version = $Matches[1]
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path -LiteralPath $defaultPath)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package installer, portable ZIP, checksums, and manifests
+        shell: pwsh
+        run: |
+          .\scripts\package-release.ps1 -SkipBuild -ExpectedVersion "${{ steps.meta.outputs.version }}"
+
+      - name: Upload WinGet and Scoop manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests-${{ steps.meta.outputs.tag }}
+          path: |
+            dist/winget/
+            dist/scoop/
+          if-no-files-found: error
+
+      - name: Prepare release notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $sums = (Get-Content -LiteralPath "dist\SHA256SUMS.txt" -Raw).Trim()
+          $template = @'
+          ### Downloads
+
+          - **Installer (recommended)**: `TwinkleLite-Setup-__VER__-x64.exe` — per-user install by default (no admin required), optional all-users mode, Start Menu shortcut, optional Start with Windows & CLI `PATH`, clean uninstaller.
+          - **Portable**: `TwinkleLite-Portable-__VER__-x64.zip` — single self-contained `twinkle-lite.exe` with `README.md` and `LICENSE`.
+
+          > **Note on Windows SmartScreen:** Release binaries are currently unsigned. Windows SmartScreen may show a warning on first run; verify download integrity with `SHA256SUMS.txt` below.
+
+          ### SHA-256 Checksums
+
+          ```text
+          __SUMS__
+          ```
+          '@
+          $notes = $template.Replace('__VER__', $ver).Replace('__SUMS__', $sums) + "`n"
+          [System.IO.File]::WriteAllText("dist\RELEASE_NOTES.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Create Draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $assets = @(
+            "dist\TwinkleLite-Setup-$ver-x64.exe",
+            "dist\TwinkleLite-Portable-$ver-x64.zip",
+            "dist\SHA256SUMS.txt"
+          )
+
+          $existingJson = gh release view $tag --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $existing = $existingJson | ConvertFrom-Json
+            if (-not $existing.isDraft) {
+              throw "Release $tag is already published. Refusing to overwrite a published release."
+            }
+            gh release upload $tag @assets --clobber
+            gh release edit $tag --title "Twinkle Lite $tag" --notes-file "dist\RELEASE_NOTES.md"
+          } else {
+            gh release create $tag @assets `
+              --draft `
+              --target "${{ github.sha }}" `
+              --title "Twinkle Lite $tag" `
+              --notes-file "dist\RELEASE_NOTES.md" `
+              --generate-notes
+          }

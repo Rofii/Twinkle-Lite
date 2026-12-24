@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: Rofii.TwinkleLite
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: Rofii
+PublisherUrl: https://github.com/Rofii
+PublisherSupportUrl: https://github.com/Rofii/Twinkle-Lite/issues
+Author: Rofii
+PackageName: Twinkle Lite
+PackageUrl: https://github.com/Rofii/Twinkle-Lite
+License: MIT
+LicenseUrl: https://github.com/Rofii/Twinkle-Lite/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Rofii
+ShortDescription: A tiny native Windows tray app for DDC/CI monitor brightness, contrast, and night mode warmth.
+Description: |-
+  Twinkle Lite is a low-memory Windows 10/11 x64 tray application for DDC/CI
+  monitor brightness, contrast, and manual desktop-wide night mode warmth.
+  Built as a single native Rust/Win32 process with no web view, no GUI toolkit,
+  no idle polling, and no telemetry.
+Moniker: twinkle-lite
+Tags:
+  - brightness
+  - contrast
+  - ddc
+  - ddc-ci
+  - display
+  - monitor
+  - night-mode
+  - tray
+ReleaseNotesUrl: https://github.com/Rofii/Twinkle-Lite/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

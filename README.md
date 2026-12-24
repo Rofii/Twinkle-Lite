@@ -11,7 +11,8 @@ contrast, and manual desktop-wide night mode warmth — built as a low-memory
 replacement for Twinkle Tray.
 
 Single Rust/raw-Win32 process. No web view, no GUI toolkit, no idle polling, no
-installer, no network calls or telemetry.
+network calls or telemetry. Available as a standard Windows installer or a
+portable single `.exe`.
 
 | Metric | Twinkle Lite (idle) | Twinkle Tray (original) | Difference |
 | --- | ---: | ---: | --- |
@@ -49,6 +50,38 @@ installer, no network calls or telemetry.
   ID and optionally restores it on launch/reconnect.
 - **CLI**: Twinkle Tray-style command-line flags forwarded to the running
   single instance.
+
+---
+
+## Installation
+
+Download the latest release from [GitHub Releases](https://github.com/Rofii/Twinkle-Lite/releases):
+
+- **Windows Installer (`TwinkleLite-Setup-<version>-x64.exe`) — Recommended**:
+  - Defaults to a per-user install (`%LOCALAPPDATA%\Programs\Twinkle Lite`) with
+    no administrator prompt, or optionally installs for all users
+    (`Program Files\Twinkle Lite`).
+  - Creates a Start Menu shortcut, registers `App Paths` (`Win+R` →
+    `twinkle-lite`), and offers optional **Start with Windows**, Desktop
+    shortcut, and CLI `PATH` integration.
+  - Cleanly stops any running instance during upgrades/uninstalls (restoring
+    night mode) and removes its startup registry entry on uninstall.
+- **Portable (`TwinkleLite-Portable-<version>-x64.zip`)**:
+  - Extract `twinkle-lite.exe` anywhere and run it directly — no installation
+    required.
+
+### Checksums & SmartScreen
+
+Every release includes `SHA256SUMS.txt`. You can verify a download in PowerShell:
+
+```powershell
+Get-FileHash .\TwinkleLite-Setup-1.0.0-x64.exe -Algorithm SHA256
+```
+
+> **Windows SmartScreen:** Release binaries are currently unsigned, so Windows
+> SmartScreen may display *"Windows protected your PC"* on first launch until a
+> release builds reputation. Click **More info → Run anyway** after verifying the
+> SHA-256 hash if you wish to proceed, or build from source below.
 
 ---
 
@@ -244,7 +277,7 @@ baseline.
   unplug/reconnect, real OS suspend/resume, HDR displays, full-screen exclusive
   games, light-theme visual rendering, and UIA accessibility.
 - **Out of scope for v1**: schedules, per-app profiles, monitor rename/reorder
-  UI, gamma dimming, localization, installer, auto-update, and UIA
+  UI, gamma dimming, localization, code signing, auto-update, and UIA
   accessibility peers.
 
 ---
@@ -266,9 +299,14 @@ baseline.
 | `src/theme.rs` | Palettes, fonts, GDI helpers, DWM polish |
 | `src/win.rs` | Shared Win32/text/DPI helpers |
 | `scripts/measure-memory.ps1` | Aggregate process memory/CPU measurement |
+| `scripts/package-release.ps1` | Build installer, portable ZIP, `SHA256SUMS.txt`, and WinGet/Scoop manifests |
 | `scripts/smoke-test.ps1` | Safe smoke test (restores brightness; closes only windows it opened) |
+| `packaging/innosetup/` | Inno Setup 6 installer definition (`twinkle-lite.iss`) |
+| `packaging/winget/` | WinGet manifest templates (`Rofii.TwinkleLite*.yaml`) |
+| `packaging/scoop/` | Scoop manifest template (`twinkle-lite.json`) |
+| `.github/workflows/` | GitHub Actions CI (`ci.yml`) and Draft Release (`release.yml`) |
 | `AGENTS.md` | Repository guide for coding agents |
-| `docs/` | Detailed architecture, night mode, UI, and hardware testing docs |
+| `docs/` | Detailed architecture, night mode, UI, hardware testing, and releasing docs |
 
 ```powershell
 # Measure original Twinkle Tray (run with it open)

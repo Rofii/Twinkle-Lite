@@ -56,6 +56,7 @@ const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_THEMECHANGED: u32 = 0x031A;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
+const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
@@ -1283,9 +1284,13 @@ impl App {
             }
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    self.night_mode.shutdown_restore();
+                    if (lparam as usize & ENDSESSION_CLOSEAPP) != 0 {
+                        self.request_exit();
+                    } else {
+                        self.night_mode.shutdown_restore();
+                        self.save_config_now();
+                    }
                 }
-                self.save_config_now();
                 0
             }
             WM_CLOSE => {

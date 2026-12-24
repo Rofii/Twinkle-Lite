@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: Rofii.TwinkleLite
+PackageVersion: {{VERSION}}
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+UpgradeBehavior: install
+Commands:
+  - twinkle-lite
+ProductCode: '{6C7AC7CC-0B32-46DA-808F-BBA11DFE75C9}_is1'
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerUrl: https://github.com/Rofii/Twinkle-Lite/releases/download/v{{VERSION}}/TwinkleLite-Setup-{{VERSION}}-x64.exe
+    InstallerSha256: {{INSTALLER_SHA256}}
+    InstallerSwitches:
+      Custom: /CURRENTUSER
+  - Architecture: x64
+    Scope: machine
+    InstallerUrl: https://github.com/Rofii/Twinkle-Lite/releases/download/v{{VERSION}}/TwinkleLite-Setup-{{VERSION}}-x64.exe
+    InstallerSha256: {{INSTALLER_SHA256}}
+    InstallerSwitches:
+      Custom: /ALLUSERS
+ManifestType: installer
+ManifestVersion: 1.10.0

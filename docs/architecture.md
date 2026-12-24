@@ -6,11 +6,24 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 ## Build and packaging facts
 
 - Rust 2021; direct dependencies are `windows-sys 0.59` and build-dependency
-  `embed-resource 3`. No CI or installer.
-- `build.rs` embeds `resources.rc`: icon ID `1` (`assets/twinkle.ico`) and
-  manifest ID `24` (`assets/app.manifest`, enabling `PerMonitorV2` DPI
-  awareness and Common Controls v6). `tools/make_icon.py` regenerates the icon
-  using only the Python standard library.
+  `embed-resource 3`.
+- `build.rs` reads `CARGO_PKG_VERSION` / `CARGO_PKG_DESCRIPTION` and generates
+  `OUT_DIR/app.manifest` (syncing `version="MAJOR.MINOR.PATCH.0"` from
+  `assets/app.manifest`, which enables `PerMonitorV2` DPI awareness and Common
+  Controls v6) and `OUT_DIR/twinkle-lite.rc` (embedding icon ID `1` from
+  `assets/twinkle.ico`, manifest ID `24`, and a `1 VERSIONINFO` PE resource).
+  `tools/make_icon.py` regenerates the icon using only the Python standard
+  library.
+- Release packaging lives in `packaging/innosetup/twinkle-lite.iss` (Inno Setup
+  6, immutable `AppId` GUID `{6C7AC7CC-0B32-46DA-808F-BBA11DFE75C9}` — never
+  change after v1.0.0), `packaging/winget/`, `packaging/scoop/`, and
+  `scripts/package-release.ps1`. GitHub Actions workflows live in
+  `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- The installer defaults to per-user (`PrivilegesRequired=lowest` with
+  `PrivilegesRequiredOverridesAllowed=dialog`), always registers `App Paths`
+  under `HKA`, always writes/removes the optional autostart entry in `HKCU` (to
+  stay synchronized with `config::autostart`), and gracefully closes any running
+  instance via `WM_CLOSE` + Restart Manager before installing or uninstalling.
 
 ## Runtime layout and identifiers
 
@@ -84,8 +97,10 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 - **Exit cleanup**: `App::request_exit` unregisters hotkeys, restores/releases
   night mode via `night_mode.shutdown_restore()`, removes the tray icon, saves
   config, clears `GWLP_USERDATA` before destroying the host, and posts quit.
-  `WM_ENDSESSION` (`wparam != 0`), `WM_DESTROY`, and `App::shutdown` also call
-  `night_mode.shutdown_restore()`.
+  `WM_ENDSESSION` (`wparam != 0`) calls `request_exit()` when
+  `ENDSESSION_CLOSEAPP` is set (Windows Restart Manager / installer upgrades)
+  and otherwise calls `night_mode.shutdown_restore()` + `save_config_now()`.
+  `WM_DESTROY` and `App::shutdown` also call `night_mode.shutdown_restore()`.
 
 ## `src/worker.rs` and `src/monitor.rs`
 
