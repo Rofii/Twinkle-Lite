@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
@@ -16,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::night_mode;
-use crate::win::{app_data_dir, wide};
+use crate::win::{app_data_dir, from_wide, wide};
 use crate::worker::{
     HOTKEY_BRIGHTEN_ID, HOTKEY_COOLER_ID, HOTKEY_DIM_ID, HOTKEY_MONITORS_OFF_ID,
     HOTKEY_NIGHT_MODE_ID, HOTKEY_WARMER_ID,
@@ -346,12 +348,39 @@ impl Settings {
         app_data_dir().join(CONFIG_FILE)
     }
 
-    pub fn load() -> Self {
-        let path = Self::config_path();
-        match fs::read_to_string(&path) {
-            Ok(text) => Self::from_ini(&text),
-            Err(_) => Self::default(),
+    /// Load settings. The second value is true when the file on disk holds data
+    /// that could not be read exactly, so it must be backed up before a save.
+    pub fn load() -> (Self, bool) {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> (Self, bool) {
+        let mut attempts = 0;
+        loop {
+            match fs::read(path) {
+                Ok(bytes) => {
+                    let (text, exact) = decode_ini(&bytes);
+                    return (Self::from_ini(&text), !exact);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return (Self::default(), false);
+                }
+                Err(error) => {
+                    // Another program may hold the file open for a moment.
+                    attempts += 1;
+                    if attempts >= 5 {
+                        eprintln!("Twinkle Lite: could not read settings: {error}");
+                        return (Self::default(), true);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
+    }
+
+    /// Keep the current file as `settings.ini.bak` before it is replaced.
+    pub fn backup_existing() -> Result<(), String> {
+        backup_file(&Self::config_path())
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -521,6 +550,40 @@ impl Settings {
     }
 }
 
+fn backup_file(path: &Path) -> Result<(), String> {
+    let backup = path.with_extension("ini.bak");
+    match fs::copy(path, &backup) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        // An unreadable file can sometimes still be renamed.
+        Err(_) => fs::rename(path, &backup)
+            .map_err(|e| format!("Could not back up unreadable settings: {e}")),
+    }
+}
+
+/// Decode an INI file saved as UTF-8 (with or without BOM) or UTF-16 with BOM.
+/// The second value is false when some bytes had to be replaced.
+fn decode_ini(bytes: &[u8]) -> (String, bool) {
+    let utf16 = |body: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect();
+        match String::from_utf16(&units) {
+            Ok(text) => (text, body.len().is_multiple_of(2)),
+            Err(_) => (String::from_utf16_lossy(&units), false),
+        }
+    };
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(body, u16::from_le_bytes);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(body, u16::from_be_bytes);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(body) {
+        Ok(text) => (text.to_string(), true),
+        Err(_) => (String::from_utf8_lossy(body).into_owned(), false),
+    }
+}
+
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -539,7 +602,18 @@ pub mod autostart {
         format!("\"{exe}\" --minimized")
     }
 
+    /// Windows paths are case-insensitive, so compare the command that way.
+    pub(super) fn same_command(stored: &str, expected: &str) -> bool {
+        stored.trim().to_lowercase() == expected.to_lowercase()
+    }
+
+    /// True only when the Run value starts this executable. A value left by a
+    /// moved or deleted copy counts as off, so enabling it again repairs it.
     pub fn is_enabled() -> bool {
+        stored_command().is_some_and(|command| same_command(&command, &current_command()))
+    }
+
+    fn stored_command() -> Option<String> {
         let key = wide(RUN_KEY);
         let mut hkey: HKEY = std::ptr::null_mut();
         let status = unsafe {
@@ -552,25 +626,30 @@ pub mod autostart {
             )
         };
         if status != 0 {
-            return false;
+            return None;
         }
         let name = wide(RUN_VALUE);
         let mut kind = 0u32;
-        let mut size = 0u32;
+        // Windows limits Run commands to 260 characters; allow for longer values.
+        let mut buffer = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buffer) as u32;
         let status = unsafe {
             RegQueryValueExW(
                 hkey,
                 name.as_ptr(),
                 std::ptr::null_mut(),
                 &mut kind,
-                std::ptr::null_mut(),
+                buffer.as_mut_ptr() as *mut u8,
                 &mut size,
             )
         };
         unsafe {
             RegCloseKey(hkey);
         }
-        status == 0 && size > 0 && kind == REG_SZ
+        if status != 0 || kind != REG_SZ {
+            return None;
+        }
+        Some(from_wide(&buffer[..size as usize / 2]))
     }
 
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
@@ -624,7 +703,6 @@ pub mod autostart {
         }
         result
     }
-
 }
 
 #[cfg(test)]
@@ -717,6 +795,61 @@ Foo=Bar
         assert_eq!(s.hotkey_monitors_off, None);
         assert_eq!(s.displays["id1"].brightness, Some(100));
         assert_eq!(s.displays["id1"].name.as_deref(), Some("Desk"));
+    }
+
+    #[test]
+    fn decodes_common_encodings() {
+        let text = "[General]\r\nStep=7\r\n[Display: id1]\r\nName=Caf\u{e9}\r\n";
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(text.as_bytes());
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        for bytes in [text.as_bytes().to_vec(), bom, utf16] {
+            assert_eq!(decode_ini(&bytes), (text.to_string(), true));
+        }
+        // ANSI text keeps every readable setting and asks for a backup.
+        let ansi: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+        let (decoded, exact) = decode_ini(&ansi);
+        assert!(!exact);
+        let settings = Settings::from_ini(&decoded);
+        assert_eq!(settings.step, 7);
+        assert!(settings.displays["id1"].name.as_deref().unwrap().starts_with("Caf"));
+    }
+
+    #[test]
+    fn unreadable_settings_request_a_backup() {
+        let dir = std::env::temp_dir().join(format!("twinkle-lite-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE);
+        assert_eq!(Settings::load_from(&path), (Settings::default(), false));
+        assert!(backup_file(&path).is_ok());
+        fs::write(&path, b"[General]\r\nStep=7\r\n;\xE9\r\n").unwrap();
+        let (settings, needs_backup) = Settings::load_from(&path);
+        assert_eq!((settings.step, needs_backup), (7, true));
+        backup_file(&path).unwrap();
+        assert_eq!(
+            fs::read(dir.join("settings.ini.bak")).unwrap(),
+            fs::read(&path).unwrap()
+        );
+        // A directory in place of the file is an error other than "not found".
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), (Settings::default(), true));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autostart_matches_only_this_executable() {
+        let expected = "\"C:\\Apps\\twinkle-lite.exe\" --minimized";
+        assert!(autostart::same_command(
+            "\"c:\\apps\\Twinkle-Lite.exe\" --minimized",
+            expected
+        ));
+        assert!(!autostart::same_command(
+            "\"C:\\Old\\twinkle-lite.exe\" --minimized",
+            expected
+        ));
+        assert!(!autostart::same_command("", expected));
     }
 
     #[test]

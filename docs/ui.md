@@ -11,16 +11,22 @@ Reference for `flyout.rs`, `settings_ui.rs`, `overlay.rs`, `theme.rs`, and
   live `2500–6250 K` slider in `250 K` steps that activates night mode on
   drag/click), Refresh button, Esc close, outside-click close, and a gear
   button that opens Settings.
-- Brightness/contrast slider drags send worker commands; external/CLI changes
-  refresh open UI via `on_data_changed`, external night mode changes via
+- Brightness/contrast slider drags send worker commands; results of
+  any worker command (panel, hotkey, CLI) refresh open UI via `on_worker_done`,
+  scans and tab changes via `on_data_changed`, external night mode changes via
   `on_night_mode_changed`, and theme changes via `on_theme_changed`.
+- A drag sends at most one value every 80 ms. Slider commands are numbered
+  (`Source::Ui(n)`); the preview stays until the newest one finishes.
 
 ## `src/settings_ui.rs`
 
 - Dark/light-themed top-level Settings window (`TwinkleLite.Settings`)
   following Windows `AppsUseLightTheme`, with DWM dark titlebar via
   `apply_popup_dwm` and app icon, using a 3-card layout (Display controls,
-  Night mode, Behavior).
+  Night mode, Behavior). `SettingsFit` uses one column when it fits the work
+  area, otherwise two columns, and shrinks the content only if neither fits. On
+  `WM_DPICHANGED` the window is fitted again (after the drag ends if it is being
+  moved).
 - Interactive controls are custom/owner-drawn to match the active theme:
   - Custom `TwinkleLite.Slider` controls (mouse + keyboard arrows / `Home` /
     `End` / `PageUp` / `PageDown`) for brightness step (`1–25`) and night mode
@@ -29,7 +35,7 @@ Reference for `flyout.rs`, `settings_ui.rs`, `overlay.rs`, `theme.rs`, and
   - Six rebindable `TwinkleLite.Hotkey` capture controls mapped via
     `HotkeyAction` with cross-action duplicate checking. Capture shows
     `"Press keys..."` and errors in red; `Esc` cancels, `Delete`/`Backspace`
-    clears.
+    without a modifier clears. `Enter`, `Space`, or a click starts capture.
   - Night mode status text and an owner-drawn toggle button (`Turn on night
     mode` when off; `Turn off night mode` when active or restore failed).
   - Owner-drawn checkboxes for Restore brightness, Show overlay, and Start with
@@ -60,6 +66,6 @@ Reference for `flyout.rs`, `settings_ui.rs`, `overlay.rs`, `theme.rs`, and
   (DPI is `PerMonitorV2`). Clean up all fonts, pens, and brushes to avoid GDI
   leaks.
 - `win.rs`: shared conversion/DPI/layout helpers (`wide`, `from_wide`, `scale`,
-  `work_area`, `center_on_work_area`, `outer_size`, module instance) and
+  `primary_dpi`, `work_area`, `center_on_work_area`, `outer_size`, module instance) and
   message constants (`WM_TRAYICON`, `WM_WORKER_EVENT`). Keep helper signatures
   minimal and warning-free.

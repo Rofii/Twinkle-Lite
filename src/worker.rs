@@ -20,7 +20,8 @@ pub const HOTKEY_NIGHT_MODE_ID: i32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    Ui,
+    /// Panel slider change with its request number.
+    Ui(u64),
     Hotkey,
     Cli { overlay: bool, panel: bool },
 }
@@ -96,6 +97,9 @@ pub enum Event {
     },
     ScanFinished {
         generation: u64,
+        /// An active display did not open, had no stable ID, or rejected its
+        /// brightness restore, so a later scan may do better.
+        incomplete: bool,
     },
     OpDone(OpDone),
 }
@@ -117,6 +121,7 @@ fn run_worker(hwnd: HWND, rx: Receiver<Command>, event_tx: Sender<Event>) {
         hwnd,
         tx: event_tx,
         displays: Vec::new(),
+        applied: HashMap::new(),
     };
     while let Ok(command) = rx.recv() {
         match command {
@@ -160,6 +165,9 @@ struct Worker {
     hwnd: HWND,
     tx: Sender<Event>,
     displays: Vec<MonitorHandle>,
+    /// Last brightness this worker set per display. A scan request carries saved
+    /// values captured before queued changes ran, so these take precedence.
+    applied: HashMap<String, u8>,
 }
 
 impl Worker {
@@ -174,15 +182,19 @@ impl Worker {
     fn scan(&mut self, generation: u64, restore: bool, saved: Vec<(String, u8)>) {
         // Drop old handles before enumerating again.
         self.displays.clear();
-        let saved: HashMap<String, u8> = saved.into_iter().collect();
+        let mut saved: HashMap<String, u8> = saved.into_iter().collect();
+        saved.extend(self.applied.iter().map(|(id, pct)| (id.clone(), *pct)));
+        let mut incomplete = false;
         for (info, hmonitor) in enumerate_monitor_handles() {
+            incomplete |= info.has_fallback_id();
             let Some(mut monitor) = MonitorHandle::open(info, hmonitor) else {
+                incomplete = true;
                 continue;
             };
             if restore {
                 if let Some(&target) = saved.get(monitor.info.id.as_str()) {
                     if target != monitor.brightness {
-                        let _ = monitor.set_brightness_pct(target);
+                        incomplete |= monitor.set_brightness_pct(target).is_err();
                     }
                 }
             }
@@ -193,11 +205,20 @@ impl Worker {
                 snapshot,
             });
         }
-        self.emit(Event::ScanFinished { generation });
+        self.emit(Event::ScanFinished {
+            generation,
+            incomplete,
+        });
     }
 
     fn find_index(&self, id: &str) -> Option<usize> {
         self.displays.iter().position(|display| display.info.id == id)
+    }
+
+    fn remember_brightness(&mut self, index: usize) {
+        let display = &self.displays[index];
+        self.applied
+            .insert(display.info.id.clone(), display.brightness);
     }
 
     fn update_for(&self, index: usize) -> ValueUpdate {
@@ -296,6 +317,7 @@ impl Worker {
         for index in indices {
             match self.displays[index].set_brightness_pct(pct) {
                 Ok(()) => {
+                    self.remember_brightness(index);
                     succeeded.push(index);
                     updates.push(self.update_for(index));
                 }
@@ -333,6 +355,7 @@ impl Worker {
             let target = (self.displays[index].brightness as i32 + delta).clamp(0, 100) as u8;
             match self.displays[index].set_brightness_pct(target) {
                 Ok(()) => {
+                    self.remember_brightness(index);
                     succeeded.push(index);
                     updates.push(self.update_for(index));
                 }
@@ -392,6 +415,7 @@ impl Worker {
                 Ok(()) => {
                     succeeded.push(index);
                     if code == 0x10 || code == 0x12 {
+                        self.remember_brightness(index);
                         updates.push(self.update_for(index));
                     }
                 }
@@ -409,7 +433,11 @@ impl Worker {
                 value: self.average_contrast_over(&succeeded),
                 error: None,
             }),
-            _ => None,
+            _ => Some(OverlayInfo {
+                label: format!("VCP 0x{code:02X}"),
+                value: None,
+                error: None,
+            }),
         };
         self.finish(updates, overlay, errors, response, source);
     }

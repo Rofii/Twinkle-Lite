@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v1.0.0; must match Cargo.toml)'
+        description: 'Existing release tag to build (e.g. v1.0.0; must match Cargo.toml)'
         required: true
         type: string
 
@@ -22,17 +22,18 @@ jobs:
       RUSTFLAGS: "-D warnings"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A manual run must build the tag that was typed, not the selected branch.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Resolve and validate release tag
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}".Trim()
-          } else {
-            "${{ github.ref_name }}".Trim()
-          }
+          $tag = $env:RELEASE_TAG
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
             throw "Release tag '$tag' must match vMAJOR.MINOR.PATCH (e.g. v1.0.0)."
           }
@@ -41,10 +42,12 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
         run: cargo test --locked
@@ -67,7 +70,7 @@ jobs:
           .\scripts\package-release.ps1 -SkipBuild -ExpectedVersion "${{ steps.meta.outputs.version }}"
 
       - name: Upload WinGet and Scoop manifests artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package-manifests-${{ steps.meta.outputs.tag }}
           path: |
@@ -121,7 +124,7 @@ jobs:
           } else {
             gh release create $tag @assets `
               --draft `
-              --target "${{ github.sha }}" `
+              --verify-tag `
               --title "Twinkle Lite $tag" `
               --notes-file "dist\RELEASE_NOTES.md" `
               --generate-notes
