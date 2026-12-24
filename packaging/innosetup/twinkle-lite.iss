@@ -78,7 +78,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Parameters: "
 ; Register App Paths so Win+R -> "twinkle-lite" works without mutating PATH.
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
-; Always write Run key to HKCU so it stays synchronized with the app's own Start with Windows toggle.
+; The Run key is always in HKCU, shared with the app's own Start with Windows toggle.
+; [Code] sets this task from the current value on upgrade and removes the value when unticked.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TwinkleLite"; ValueData: """{app}\{#AppExeName}"" --minimized"; Tasks: autostart
 
 [Run]
@@ -90,6 +91,49 @@ const
   HOST_WINDOW_CLASS = 'TwinkleLite.Host';
   RUN_KEY = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RUN_VALUE = 'TwinkleLite';
+
+var
+  AutostartTaskSynced: Boolean;
+
+{ True when the per-user startup entry runs the copy installed in Dir. A portable
+  copy or another install elsewhere is not ours to change. }
+function RunValueStartsAppIn(const Dir: string): Boolean;
+var
+  Command, Exe: string;
+begin
+  Result := False;
+  if Dir = '' then
+    Exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, Command) then
+    Exit;
+  Command := Lowercase(Trim(Command));
+  if (Command <> '') and (Command[1] = '"') then
+    Delete(Command, 1, 1);
+  Exe := Lowercase(AddBackslash(Dir) + '{#AppExeName}');
+  Result := Copy(Command, 1, Length(Exe)) = Exe;
+end;
+
+{ True when the command line chooses the autostart task itself. }
+function AutostartTaskSetByCommandLine: Boolean;
+begin
+  Result := (ExpandConstant('{param:TASKS|<none>}') <> '<none>') or
+    (Pos('autostart', Lowercase(ExpandConstant('{param:MERGETASKS|}'))) > 0);
+end;
+
+{ On upgrade, use the current startup setting instead of the previous task choice,
+  because the user may have changed it in the app since then. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or AutostartTaskSynced then
+    Exit;
+  AutostartTaskSynced := True;
+  if (WizardForm.PrevAppDir = '') or AutostartTaskSetByCommandLine then
+    Exit;
+  if RunValueStartsAppIn(WizardForm.PrevAppDir) then
+    WizardSelectTasks('autostart')
+  else
+    WizardSelectTasks('!autostart');
+end;
 
 procedure CloseRunningTwinkleLite;
 var
@@ -242,8 +286,14 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+  if CurStep <> ssPostInstall then
+    Exit;
+  if WizardIsTaskSelected('addtopath') then
     AddDirToPath(ExpandConstant('{app}'));
+  if (not WizardIsTaskSelected('autostart')) and
+    (RunValueStartsAppIn(ExpandConstant('{app}')) or
+     RunValueStartsAppIn(WizardForm.PrevAppDir)) then
+    RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
 end;
 
 function InitializeUninstall(): Boolean;
@@ -258,8 +308,8 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    { Always clear the per-user startup entry so uninstall never leaves a stale Run value. }
-    if RegValueExists(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) then
+    { Remove our startup entry, but keep one that belongs to a portable copy. }
+    if RunValueStartsAppIn(ExpandConstant('{app}')) then
       RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
 
     RemoveDirFromPath(ExpandConstant('{app}'));

@@ -12,7 +12,7 @@ use windows_sys::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DISPLAYCONFIG_TARGET_DEVICE_NAME, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows_sys::Win32::Foundation::{GetLastError, BOOL, HANDLE, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_INSUFFICIENT_BUFFER, HANDLE, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -43,6 +43,11 @@ impl MonitorInfo {
         }
     }
 
+    /// True when only the GDI name (`\\.\DISPLAYn`) is known, which can change
+    /// between sessions and must not be treated as a stable ID.
+    pub fn has_fallback_id(&self) -> bool {
+        self.id == self.device
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -276,30 +281,46 @@ unsafe extern "system" fn enum_monitor_callback(
     1
 }
 
+fn active_display_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    // The topology can change between the two calls; retry with fresh sizes.
+    for _ in 0..4 {
+        unsafe {
+            let (mut path_count, mut mode_count) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+                != 0
+                || path_count == 0
+            {
+                break;
+            }
+            let mut paths =
+                vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
+            let mut modes =
+                vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
+            let status = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if status == 0 {
+                paths.truncate(path_count as usize);
+                return paths;
+            }
+            if status != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Map `\\.\DISPLAYn` to (friendly name, stable monitor device path).
 fn display_config_map() -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     unsafe {
-        let (mut path_count, mut mode_count) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != 0
-            || path_count == 0
-        {
-            return map;
-        }
-        let mut paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
-        let mut modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            return map;
-        }
-        for path in paths.iter().take(path_count as usize) {
+        for path in &active_display_paths() {
             let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
             source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
             source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;

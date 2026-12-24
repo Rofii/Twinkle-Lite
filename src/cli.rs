@@ -20,6 +20,11 @@ use crate::win::wide;
 
 pub const HOST_CLASS: &str = "TwinkleLite.Host";
 pub const COPYDATA_MAGIC: usize = 0x5457_4C54; // "TWLT"
+/// `WM_COPYDATA` results: rejected (0), accepted (1), or temporarily busy
+/// because a menu or message box is open (2).
+pub const COPYDATA_ACCEPTED: isize = 1;
+pub const COPYDATA_BUSY: isize = 2;
+const BUSY_RETRY: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selector {
@@ -175,6 +180,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                     return Err("VCP code must be between 1 and 255.".into());
                 }
                 let value = parse_number(value_text)?;
+                if value > 0xFFFF {
+                    return Err("VCP value must be between 0 and 65535.".into());
+                }
                 op = Some(CliOp::Vcp {
                     code: code as u8,
                     value,
@@ -320,16 +328,29 @@ pub fn forward_to_running(args: &[String]) -> Result<String, String> {
         lpData: payload_w.as_ptr() as *mut c_void,
     };
     let mut result = 0usize;
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_COPYDATA,
-            0,
-            &cds as *const COPYDATASTRUCT as LPARAM,
-            SMTO_ABORTIFHUNG,
-            10000,
-            &mut result,
-        )
+    let busy_deadline = Instant::now() + BUSY_RETRY;
+    let sent = loop {
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_COPYDATA,
+                0,
+                &cds as *const COPYDATASTRUCT as LPARAM,
+                SMTO_ABORTIFHUNG,
+                10000,
+                &mut result,
+            )
+        };
+        if sent == 0 || result as isize != COPYDATA_BUSY {
+            break sent;
+        }
+        if Instant::now() >= busy_deadline {
+            return Err(
+                "Twinkle Lite is busy because its menu or a message box is open. Close it and try again."
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     if sent == 0 || result == 0 {
         let _ = fs::remove_file(&reply_path);
@@ -353,24 +374,29 @@ pub fn forward_to_running(args: &[String]) -> Result<String, String> {
 }
 
 pub fn help_text() -> &'static str {
-    "\
-Twinkle Lite 1.0.0 - native monitor brightness for Windows
+    concat!(
+        "Twinkle Lite ",
+        env!("CARGO_PKG_VERSION"),
+        " - native monitor brightness for Windows
 
 Usage:
-  twinkle-lite.exe [--show | --settings | --quit]
+  twinkle-lite.exe [--minimized | --show | --settings | --quit]
 
 When Twinkle Lite is running, send commands to it:
   --List                     List detected DDC/CI displays and values
   --MonitorNum=N             Select display N (starts at 1, left to right)
-  --MonitorID=TEXT           Select a display by part of its stable ID
+  --MonitorID=TEXT           Select a display by part of its stable ID, or by its
+                             exact device name (for example DISPLAY1)
   --All                      Select every display
   --Set=0..100               Set brightness percentage
   --Offset=-30..30           Adjust brightness by a percentage offset
-  --VCP=CODE:VALUE           Send a raw DDC/CI VCP value (decimal or 0x hex)
+  --VCP=CODE:VALUE           Send a raw DDC/CI VCP value (decimal or 0x hex,
+                             code 1..255, value 0..65535)
   --Overlay                  Show the on-screen level after changing
   --Panel                    Open the brightness panel after changing
   --Show                     Open the brightness panel
   --Settings                 Open the settings window
+  --Minimized                Start in the tray without opening a window
   --Quit                     Exit Twinkle Lite
   --Version                  Print version
   --Help                     Show this help
@@ -381,6 +407,7 @@ Examples:
   twinkle-lite.exe --All --Offset=-10 --Overlay
   twinkle-lite.exe --MonitorID=UID4357 --VCP=0x12:60
 "
+    )
 }
 
 /// Attach to the parent console when stdout/stderr are not redirected, so
@@ -438,6 +465,12 @@ mod tests {
         assert_eq!(parse(&args(&["--Show"])).unwrap(), Parsed::Show);
         assert_eq!(parse(&args(&["--Settings"])).unwrap(), Parsed::Settings);
         assert_eq!(parse(&args(&["--Quit"])).unwrap(), Parsed::Quit);
+    }
+
+    #[test]
+    fn help_text_uses_package_version() {
+        let first = help_text().lines().next().unwrap();
+        assert!(first.starts_with(concat!("Twinkle Lite ", env!("CARGO_PKG_VERSION"), " ")));
     }
 
     #[test]
@@ -541,6 +574,8 @@ mod tests {
         assert!(parse(&args(&["--All", "--VCP=0x12"])).is_err());
         assert!(parse(&args(&["--All", "--VCP=0x00:5"])).is_err());
         assert!(parse(&args(&["--All", "--VCP=0x12:5:6"])).is_err());
+        assert!(parse(&args(&["--All", "--VCP=0x12:65536"])).is_err());
+        assert!(parse(&args(&["--All", "--VCP=0x12:0xFFFF"])).is_ok());
         assert!(parse(&args(&["--Bogus"])).is_err());
         assert!(parse(&args(&["plain"])).is_err());
         assert!(parse(&args(&["--List=1"])).is_err());

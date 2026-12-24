@@ -21,8 +21,10 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 - The installer defaults to per-user (`PrivilegesRequired=lowest` with
   `PrivilegesRequiredOverridesAllowed=dialog`), always registers `App Paths`
-  under `HKA`, always writes/removes the optional autostart entry in `HKCU` (to
-  stay synchronized with `config::autostart`), and gracefully closes any running
+  under `HKA`, and keeps the optional autostart entry in `HKCU` (shared with
+  `config::autostart`). On upgrade the autostart task follows the current Run
+  value, not the previous task choice; unticking it, or uninstalling, removes the
+  value only if it starts the installed copy. The installer gracefully closes any running
   instance via `WM_CLOSE` + Restart Manager before installing or uninstalling.
 
 ## Runtime layout and identifiers
@@ -54,20 +56,20 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
     `--Quit`, `--Help`, `--Version` exit 0; `--List` and actions print
     `"Twinkle Lite is not running. Start Twinkle Lite first."` and exit 1;
     invalid arguments exit 1.
-- Registers window classes, embeds icons, creates the hidden host window, loads
+- Registers window classes, loads the icons embedded by `build.rs`, creates the hidden host window, loads
   config, spawns the DDC worker, builds `App`, registers hotkeys, starts the
   initial scan, and runs the message loop. Settings messages are routed through
   `IsDialogMessageW` for tab/arrow key handling.
 
 ## `src/app.rs`
 
-- Owns `App`: host window, DPI and theme state, config, cached display list,
+- Owns `App`: host window, theme state, config, cached display list,
   worker channels, tray icon, optional flyout/settings/overlay states,
   `night_mode: NightModeController`, hotkey status/errors
   (`[_; HotkeyAction::COUNT]`), and CLI request queue.
 - Host window procedure handles tray callbacks, hotkeys (`WM_HOTKEY`), worker
   events (`WM_WORKER_EVENT`), CLI `WM_COPYDATA`, rescan and night-mode ownership
-  recheck triggers (`WM_DISPLAYCHANGE`, power resume), theme/DPI changes,
+  recheck triggers (`WM_DISPLAYCHANGE`, power resume), theme changes,
   timers, and shutdown (`WM_ENDSESSION`, `WM_CLOSE`, `WM_DESTROY`).
 - **Hotkeys**: registered on the host window with `MOD_NOREPEAT` using IDs
   `HOTKEY_BRIGHTEN_ID = 1`, `HOTKEY_DIM_ID = 2`, `HOTKEY_MONITORS_OFF_ID = 3`,
@@ -76,18 +78,29 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   worker. During Settings capture, global hotkeys are unregistered;
   `end_hotkey_capture` re-registers them. Runtime failures (shortcut already in
   use) are stored as status and shown in Settings, not panics.
-- **Timers**: `TIMER_SAVE` (400 ms), `TIMER_RESCAN` (500 ms), `TIMER_TRIM`
+- **DPI**: every window reads `win::primary_dpi()` when it opens. Settings also
+  handles `WM_DPICHANGED` in `settings_ui.rs`.
+- **Timers**: `TIMER_SAVE` (400 ms), `TIMER_RESCAN` (500 ms, or a scan retry), `TIMER_TRIM`
   (500 ms), and `TIMER_MONITORS_OFF` (waits for hotkey key release before
   posting `WM_SYSCOMMAND` / `SC_MONITORPOWER = 2` to the host window).
   `trim_working_set_soon()` calls `SetProcessWorkingSetSize(-1, -1)` to return
   unused pages after closing UI or completing operations.
+- **Scans**: `request_auto_scan` (launch, resume, display change) restores saved
+  brightness. If `ScanFinished` is `incomplete`, it repeats at most three times
+  after 1, 2, and 4 s and keeps the current list meanwhile. `request_scan` (user
+  refresh) never restores or retries.
+- **Saving**: a failed save stays dirty, is retried by the next save, and is
+  shown in Settings through `save_error`.
 - **Re-entrancy**: use `with_modal` / `modal_active` around native popup menus,
   message boxes, and any synchronous Win32 call that can dispatch messages back
   into our window procedures (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`,
   `SetWindowPos`, `SetForegroundWindow`, `SetFocus`, `SetCapture`,
   `ReleaseCapture`) to prevent overlapping `&mut App` borrows. Always handle
   `WM_NCDESTROY` before checking `modal_active()` so cleanup runs during modal
-  loops.
+  loops. `WM_KILLFOCUS` is dropped inside `with_modal`, so call
+  `cancel_hotkey_capture()` before moving focus there. Host messages are ignored
+  while a menu or message box is open: `WM_COPYDATA` returns `COPYDATA_BUSY`, and
+  queued worker events are drained afterward.
 - **Coordination**: `App::toggle_night_mode`, `App::turn_off_night_mode`, and
   `App::set_night_mode_kelvin` coordinate across hotkeys, the tray context menu
   (`Night mode` checkable item), the flyout, and Settings, syncing open UI
@@ -96,11 +109,12 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   `WM_THEMECHANGED`.
 - **Exit cleanup**: `App::request_exit` unregisters hotkeys, restores/releases
   night mode via `night_mode.shutdown_restore()`, removes the tray icon, saves
-  config, clears `GWLP_USERDATA` before destroying the host, and posts quit.
+  config, answers queued CLI callers with an error, clears `GWLP_USERDATA` before destroying the host, and posts quit.
   `WM_ENDSESSION` (`wparam != 0`) calls `request_exit()` when
   `ENDSESSION_CLOSEAPP` is set (Windows Restart Manager / installer upgrades)
   and otherwise calls `night_mode.shutdown_restore()` + `save_config_now()`.
   `WM_DESTROY` and `App::shutdown` also call `night_mode.shutdown_restore()`.
+  After joining the worker, `shutdown` records and answers its last results.
 
 ## `src/worker.rs` and `src/monitor.rs`
 
@@ -116,8 +130,12 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 - `monitor.rs` enumerates active displays with `EnumDisplayMonitors`, sorts
   left-to-right, then top-to-bottom, then by GDI device name, and maps GDI
   device names to stable monitor device-path IDs and friendly names via
-  `QueryDisplayConfig` / `DisplayConfigGetDeviceInfo`. Always persist and
+  `QueryDisplayConfig` / `DisplayConfigGetDeviceInfo` (retried if the topology
+  changes between calls). Always persist and
   compare stable IDs, not `MonitorNum` positions.
+- The worker remembers the brightness it last set per display. These values
+  override the saved values in a scan request, so a restore cannot undo a change
+  that was queued before the scan.
 - No startup VCP capability scan. Brightness/contrast are read when a display
   is opened (contrast is optional). Raw `--VCP` writes re-read hardware values
   for codes `0x10` and `0x12`. Percentage scaling lives in `pct_from_raw` /
@@ -135,7 +153,9 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   path and NUL-separated arguments via `WM_COPYDATA`, and polls the reply file
   for up to 15 s. The host accepts only `twinkle-lite-*.reply` files in the
   temp folder, writes `OK\n<payload>` or `ERR\n<message>` atomically via `.tmp`,
-  and processes queued CLI requests in order after completing the worker op.
+  and processes queued CLI requests in order after completing the worker op. If
+  the host answers `COPYDATA_BUSY`, the sender retries for 1.5 s and then reports
+  that the app is busy.
 - Keep `help_text()` in sync with `README.md`.
 
 ## `src/config.rs`
@@ -144,7 +164,11 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   `HotkeyMonitorsOff`, `NightModeKelvin`, `HotkeyWarmer`, `HotkeyCooler`,
   `HotkeyNightMode`, `RestoreBrightness`, `ShowOverlay`) and
   `[Display: <stable ID>]` (`Brightness`, optional `Name`).
-- `Settings::load` is tolerant: missing file gives defaults; unknown lines/keys
+- `Settings::load` accepts UTF-8 (with or without BOM) and UTF-16 with BOM. Other
+  text is decoded with replacement characters. After that, or after a read error
+  other than "not found", the first save copies the old file to
+  `settings.ini.bak`.
+- INI parsing is tolerant: missing file gives defaults; unknown lines/keys
   are ignored; invalid hotkeys are ignored with stderr output; booleans accept
   `1/true/yes/on` and `0/false/no/off`; `Step` clamps to `1–25`;
   `NightModeKelvin` clamps to `2500–6250` and rounds to the nearest `250 K`
@@ -163,5 +187,6 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   modifier-only keys and `Esc` are rejected; duplicate bindings are rejected in
   Settings.
 - `autostart` reads/writes the exact `HKCU` Run value using the current
-  executable path. Handle registry failures with existing `Err` messages and
+  executable path. `is_enabled` is true only if the value starts this executable,
+  so a value left by a moved copy shows as off. Handle registry failures with existing `Err` messages and
   never write the Run value during normal startup.
