@@ -304,6 +304,7 @@ set back to idle baseline.
 | `scripts/measure-memory.ps1` | aggregate process memory/CPU measurement |
 | `scripts/smoke-test.ps1` | safe smoke test (restores brightness; closes only windows it opened) |
 | `AGENTS.md` | repository guide for coding agents |
+| `docs/` | detailed architecture, night mode, UI, and hardware testing docs |
 
 ## Test scripts
 
