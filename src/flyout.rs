@@ -29,7 +29,7 @@ use crate::theme::{
     draw_text_right_vcenter, draw_toggle_switch, fill_circle, fill_rect, fill_round_rect, rgb,
     Palette,
 };
-use crate::win::{module_instance, rect_contains, scale, wide, work_area};
+use crate::win::{module_instance, primary_dpi, rect_contains, scale, wide, work_area};
 use crate::worker::{Command, Source};
 
 const FLYOUT_CLASS: &str = "TwinkleLite.Flyout";
@@ -98,6 +98,9 @@ pub struct FlyoutState {
     drag: Option<DragState>,
     night_dragging: bool,
     preview: Option<Preview>,
+    /// Newest slider command sent, and newest one the worker finished.
+    last_request: u64,
+    finished_request: u64,
     hover: Option<HitTarget>,
     tracking_leave: bool,
     drag_timer: bool,
@@ -117,6 +120,8 @@ impl FlyoutState {
             drag: None,
             night_dragging: false,
             preview: None,
+            last_request: 0,
+            finished_request: 0,
             hover: None,
             tracking_leave: false,
             drag_timer: false,
@@ -543,17 +548,22 @@ fn send_target_value(app: &mut App, target: &HitTarget, mode: SliderMode, pct: u
     if ids.is_empty() {
         return;
     }
+    let request = app.next_ui_request();
+    if let Some(state) = app.flyout.as_mut() {
+        state.last_request = request;
+    }
+    let source = Source::Ui(request);
     let command = match mode {
         SliderMode::Brightness => Command::SetBrightness {
             ids,
             pct,
-            source: Source::Ui,
+            source,
             response: None,
         },
         SliderMode::Contrast => Command::SetContrast {
             ids,
             pct,
-            source: Source::Ui,
+            source,
             response: None,
         },
     };
@@ -586,7 +596,7 @@ pub fn show_flyout(app: &mut App) {
     if app.flyout.is_some() {
         return;
     }
-    let dpi = app.dpi;
+    let dpi = primary_dpi();
     let dark = app.dark;
     let palette = Palette::for_mode(dark);
     let width = scale(376, dpi);
@@ -714,11 +724,15 @@ pub fn on_data_changed(app: &mut App) {
     }
 }
 
-pub fn on_worker_done(app: &mut App, _had_updates: bool) {
+pub fn on_worker_done(app: &mut App, source: Source) {
     let Some(state) = app.flyout.as_mut() else {
         return;
     };
-    if state.drag.is_none() {
+    if let Source::Ui(request) = source {
+        state.finished_request = state.finished_request.max(request);
+    }
+    // Keep the preview until the newest slider value has been applied.
+    if state.drag.is_none() && state.finished_request >= state.last_request {
         state.preview = None;
         if state.preview_timer {
             state.preview_timer = false;
@@ -848,7 +862,8 @@ fn update_drag(app: &mut App, hwnd: HWND, x: i32) {
                 changed = true;
             }
         }
-        if schedule_send {
+        // Restarting a running timer would postpone the send until the mouse stops.
+        if schedule_send && !state.drag_timer {
             state.drag_timer = true;
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
@@ -889,7 +904,9 @@ fn finish_drag(app: &mut App, hwnd: HWND) {
         send_target_value(app, &drag.target, drag.mode, drag.value);
     }
     if let Some(state) = app.flyout.as_mut() {
-        if !state.preview_timer {
+        if state.finished_request >= state.last_request {
+            state.preview = None;
+        } else if !state.preview_timer {
             state.preview_timer = true;
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
@@ -1589,7 +1606,7 @@ pub unsafe extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                         return 0;
                     }
                     HitTarget::Refresh => {
-                        app.request_scan(false);
+                        app.request_scan();
                         return 0;
                     }
                     HitTarget::TabBrightness => {
@@ -1707,6 +1724,7 @@ pub unsafe extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             WM_ACTIVATE => {
                 let activated = (wparam as u32) & 0xFFFF;
                 if activated == WA_INACTIVE && !modal_active() {
+                    app.on_flyout_deactivated();
                     close_flyout(app);
                 }
                 0

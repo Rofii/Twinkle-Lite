@@ -4,13 +4,15 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx;
+use windows_sys::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+};
 
 pub const WM_APP: u32 = 0x8000;
 pub const WM_TRAYICON: u32 = WM_APP + 1;
@@ -58,21 +60,37 @@ pub fn scale(value: i32, dpi: f32) -> i32 {
     (value as f32 * dpi / 96.0).round() as i32
 }
 
-pub fn dpi_for_window(hwnd: HWND) -> f32 {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 {
+fn primary_monitor() -> HMONITOR {
+    unsafe { MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// Current DPI of the primary monitor, where every window opens. Unlike
+/// `GetDpiForSystem` this follows scale changes made while the app runs.
+pub fn primary_dpi() -> f32 {
+    let (mut x, mut y) = (0u32, 0u32);
+    let status =
+        unsafe { GetDpiForMonitor(primary_monitor(), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    if status != 0 || x == 0 {
         96.0
     } else {
-        dpi as f32
+        x as f32
     }
 }
 
+/// Primary monitor work area (excludes the taskbar).
 pub fn work_area() -> RECT {
-    // Primary monitor work area (excludes the taskbar).
+    monitor_work_area(primary_monitor())
+}
+
+/// Work area of the monitor that contains most of `r`.
+pub fn work_area_for_rect(r: &RECT) -> RECT {
+    monitor_work_area(unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_work_area(hmon: HMONITOR) -> RECT {
     unsafe {
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        let hmon = MonitorFromWindow(null_mut(), MONITOR_DEFAULTTONEAREST);
         if GetMonitorInfoW(hmon, &mut info) != 0 {
             info.rcWork
         } else {
@@ -81,10 +99,11 @@ pub fn work_area() -> RECT {
     }
 }
 
-pub fn outer_size(style: u32, ex_style: u32, client_w: i32, client_h: i32) -> (i32, i32) {
+/// Window size for a client size. `dpi` is the monitor DPI used for the frame.
+pub fn outer_size(style: u32, client_w: i32, client_h: i32, dpi: f32) -> (i32, i32) {
     let mut r = rect(0, 0, client_w, client_h);
     unsafe {
-        AdjustWindowRectEx(&mut r, style, 0, ex_style);
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
     }
     (r.right - r.left, r.bottom - r.top)
 }
@@ -92,7 +111,8 @@ pub fn outer_size(style: u32, ex_style: u32, client_w: i32, client_h: i32) -> (i
 pub fn center_on_work_area(work: &RECT, width: i32, height: i32) -> (i32, i32) {
     let x = work.left + (rect_width(work) - width) / 2;
     let y = work.top + (rect_height(work) - height) / 2;
-    (x, y)
+    // Never place the title bar outside the work area.
+    (x.max(work.left), y.max(work.top))
 }
 
 pub fn app_data_dir() -> PathBuf {

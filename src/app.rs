@@ -13,7 +13,6 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT,
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -40,7 +39,7 @@ use crate::overlay;
 use crate::settings_ui;
 use crate::theme::is_dark_mode;
 use crate::win::{loword, wide, WM_TRAYICON, WM_WORKER_EVENT};
-use crate::worker::{CliReply, Command, Event, Source};
+use crate::worker::{CliReply, Command, Event, Source, ValueUpdate};
 
 // Local message and command constants (kept explicit so old and new SDK headers agree).
 const WM_NCCREATE: u32 = 0x0081;
@@ -57,6 +56,7 @@ const WM_THEMECHANGED: u32 = 0x031A;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
 const ENDSESSION_CLOSEAPP: usize = 0x0000_0001;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
@@ -71,6 +71,10 @@ const TIMER_SAVE: usize = 101;
 const TIMER_TRIM: usize = 102;
 const TIMER_RESCAN: usize = 103;
 const TIMER_MONITORS_OFF: usize = 104;
+
+/// One-shot delays for repeating an automatic scan in which an active display
+/// did not answer, for example while it is still waking up.
+const SCAN_RETRY_DELAYS_MS: [u32; 3] = [1000, 2000, 4000];
 
 const MF_STRING: u32 = 0x0000;
 const MF_SEPARATOR: u32 = 0x0800;
@@ -143,7 +147,6 @@ struct PendingCli {
 
 pub struct App {
     pub hwnd: HWND,
-    pub dpi: f32,
     pub dark: bool,
     pub config: Settings,
     pub displays: Vec<Display>,
@@ -161,8 +164,15 @@ pub struct App {
     pub night_mode: NightModeController,
     pub hotkey_status: [HotkeyStatus; HotkeyAction::COUNT],
     pub hotkey_error: [Option<String>; HotkeyAction::COUNT],
+    pub save_error: Option<String>,
     pending_cli: VecDeque<PendingCli>,
+    scan_seen: Vec<String>,
+    scan_retries_used: usize,
+    scan_retry_allowed: bool,
+    rescan_is_retry: bool,
+    ui_request: u64,
     config_dirty: bool,
+    config_needs_backup: bool,
     save_timer: bool,
     trim_timer: bool,
     rescan_timer: bool,
@@ -170,6 +180,8 @@ pub struct App {
     monitors_off_wait_keys: bool,
     monitors_off_retries: u8,
     last_tray_toggle: Instant,
+    flyout_deactivated: Option<Instant>,
+    tray_press_closes: bool,
     last_tray_menu: Instant,
     taskbar_created_msg: u32,
 }
@@ -178,26 +190,18 @@ impl App {
     pub fn new(
         hwnd: HWND,
         config: Settings,
+        config_needs_backup: bool,
         worker_tx: Sender<Command>,
         worker_rx: Receiver<Event>,
         worker: JoinHandle<()>,
         tray_icon: *mut c_void,
     ) -> Self {
-        let dpi = unsafe {
-            let dpi = GetDpiForSystem();
-            if dpi == 0 {
-                96.0
-            } else {
-                dpi as f32
-            }
-        };
         let taskbar_created_msg = {
             let name = wide("TaskbarCreated");
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(name.as_ptr()) }
         };
         Self {
             hwnd,
-            dpi,
             dark: is_dark_mode(),
             config,
             displays: Vec::new(),
@@ -215,8 +219,15 @@ impl App {
             night_mode: NightModeController::default(),
             hotkey_status: [HotkeyStatus::Disabled; HotkeyAction::COUNT],
             hotkey_error: std::array::from_fn(|_| None),
+            save_error: None,
             pending_cli: VecDeque::new(),
+            scan_seen: Vec::new(),
+            scan_retries_used: 0,
+            scan_retry_allowed: false,
+            rescan_is_retry: false,
+            ui_request: 0,
             config_dirty: false,
+            config_needs_backup,
             save_timer: false,
             trim_timer: false,
             rescan_timer: false,
@@ -224,6 +235,8 @@ impl App {
             monitors_off_wait_keys: false,
             monitors_off_retries: 0,
             last_tray_toggle: Instant::now() - Duration::from_secs(1),
+            flyout_deactivated: None,
+            tray_press_closes: false,
             last_tray_menu: Instant::now() - Duration::from_secs(1),
             taskbar_created_msg,
         }
@@ -237,10 +250,35 @@ impl App {
         }
     }
 
-    pub fn request_scan(&mut self, restore: bool) {
+    /// Number for the next panel slider command, used to match its result.
+    pub fn next_ui_request(&mut self) -> u64 {
+        self.ui_request += 1;
+        self.ui_request
+    }
+
+    /// Scan requested by the user. Leaves hardware brightness as it is.
+    pub fn request_scan(&mut self) {
+        if self.rescan_is_retry {
+            self.cancel_rescan();
+        }
+        self.scan_retry_allowed = false;
+        self.displays.clear();
+        self.start_scan(false);
+    }
+
+    /// Scan at launch, after resume, or after a display change. Restores saved
+    /// brightness and is repeated a few times if a display does not answer yet.
+    pub fn request_auto_scan(&mut self) {
+        self.scan_retry_allowed = true;
+        self.scan_retries_used = 0;
+        self.displays.clear();
+        self.start_scan(true);
+    }
+
+    fn start_scan(&mut self, restore: bool) {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scanning = true;
-        self.displays.clear();
+        self.scan_seen.clear();
         if self.flyout.is_some() {
             flyout::on_data_changed(self);
         }
@@ -260,17 +298,44 @@ impl App {
         });
     }
 
-    fn schedule_rescan(&mut self) {
+    fn cancel_rescan(&mut self) {
+        self.rescan_is_retry = false;
         if self.rescan_timer {
-            // Reset the debounce.
+            self.rescan_timer = false;
             unsafe {
                 KillTimer(self.hwnd, TIMER_RESCAN);
             }
         }
+    }
+
+    fn schedule_rescan(&mut self) {
+        // Reset the debounce and replace any pending retry.
+        self.cancel_rescan();
         self.rescan_timer = true;
         unsafe {
             SetTimer(self.hwnd, TIMER_RESCAN, 500, None);
         }
+    }
+
+    /// Returns true when another scan was scheduled.
+    fn schedule_scan_retry(&mut self) -> bool {
+        // A newer display change already scheduled a full scan.
+        if self.rescan_timer {
+            return true;
+        }
+        if !self.scan_retry_allowed {
+            return false;
+        }
+        let Some(&delay) = SCAN_RETRY_DELAYS_MS.get(self.scan_retries_used) else {
+            return false;
+        };
+        self.scan_retries_used += 1;
+        self.rescan_is_retry = true;
+        self.rescan_timer = true;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_RESCAN, delay, None);
+        }
+        true
     }
 
     pub fn schedule_save(&mut self) {
@@ -291,11 +356,25 @@ impl App {
             }
         }
         if self.config_dirty {
-            if let Err(error) = self.config.save() {
+            let error = self.write_config().err();
+            if let Some(error) = &error {
                 eprintln!("Twinkle Lite: {error}");
             }
-            self.config_dirty = false;
+            // Stay dirty after a failure so the next save tries again.
+            self.config_dirty = error.is_some();
+            if self.save_error != error {
+                self.save_error = error;
+                settings_ui::refresh_status(self);
+            }
         }
+    }
+
+    fn write_config(&mut self) -> Result<(), String> {
+        if self.config_needs_backup {
+            Settings::backup_existing()?;
+            self.config_needs_backup = false;
+        }
+        self.config.save()
     }
 
     pub(crate) fn trim_working_set_soon(&mut self) {
@@ -351,15 +430,35 @@ impl App {
         }
     }
 
+    /// Called when the panel closes because another window was activated.
+    pub fn on_flyout_deactivated(&mut self) {
+        self.flyout_deactivated = Some(Instant::now());
+    }
+
+    fn take_recent_deactivation(&mut self) -> bool {
+        self.flyout_deactivated
+            .take()
+            .is_some_and(|closed| closed.elapsed() < Duration::from_millis(400))
+    }
+
+    /// Clicking the tray icon can take focus and close the panel before the click
+    /// is reported, either on press or on release. Remember a close on press here
+    /// because the button may be held for any time.
+    fn on_tray_press(&mut self) {
+        self.tray_press_closes = self.take_recent_deactivation();
+    }
+
     fn toggle_tray_flyout(&mut self) {
         let now = Instant::now();
         if now.duration_since(self.last_tray_toggle) < Duration::from_millis(220) {
             return;
         }
         self.last_tray_toggle = now;
+        let closed_by_click =
+            std::mem::take(&mut self.tray_press_closes) | self.take_recent_deactivation();
         if self.flyout.is_some() {
             self.close_flyout();
-        } else {
+        } else if !closed_by_click {
             self.open_flyout();
         }
     }
@@ -370,6 +469,7 @@ impl App {
             return;
         }
         self.last_tray_menu = now;
+        self.cancel_hotkey_capture();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return;
@@ -429,7 +529,7 @@ impl App {
             IDM_SETTINGS => self.open_settings(),
             IDM_NIGHT_MODE => self.toggle_night_mode(false),
             IDM_MONITORS_OFF => self.schedule_monitors_off(false),
-            IDM_REFRESH => self.request_scan(false),
+            IDM_REFRESH => self.request_scan(),
             IDM_AUTOSTART => {
                 if let Err(error) = autostart::set_enabled(!auto_checked) {
                     self.warning_box("Start with Windows", &error);
@@ -455,6 +555,8 @@ impl App {
             });
             return;
         }
+        // Settings loses focus while re-entrant messages are ignored.
+        self.cancel_hotkey_capture();
         flyout::show_flyout(self);
     }
 
@@ -488,6 +590,7 @@ impl App {
         self.night_mode.shutdown_restore();
         self.remove_tray_icon();
         self.save_config_now();
+        self.fail_pending_cli();
         let hwnd = self.hwnd;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -531,6 +634,18 @@ impl App {
         settings_ui::invalidate_hotkey_controls(self);
     }
 
+    /// End an active capture and register the hotkeys again. Call this before
+    /// moving focus inside `with_modal`, where `WM_KILLFOCUS` is not handled.
+    pub fn cancel_hotkey_capture(&mut self) {
+        let capturing = self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.capturing_id.is_some());
+        if capturing {
+            self.end_hotkey_capture(false);
+        }
+    }
+
     pub fn warning_box(&self, title: &str, text: &str) {
         self.message_box(title, text, MB_OK | MB_ICONWARNING);
     }
@@ -543,9 +658,15 @@ impl App {
             .unwrap_or(self.hwnd);
         let title_w = wide(title);
         let text_w = wide(text);
-        with_modal(|| unsafe {
+        let result = with_modal(|| unsafe {
             MessageBoxW(owner, text_w.as_ptr(), title_w.as_ptr(), flags)
-        })
+        });
+        // Notifications posted while the box was open were ignored; handle the
+        // queued worker events once the caller is done.
+        unsafe {
+            PostMessageW(self.hwnd, WM_WORKER_EVENT, 0, 0);
+        }
+        result
     }
 
     // ---------- Hotkeys ----------
@@ -839,7 +960,7 @@ impl App {
             args_text.split('\0').map(str::to_string).collect()
         };
         self.handle_cli_args(args, reply);
-        1
+        cli::COPYDATA_ACCEPTED
     }
 
     fn write_cli_reply(&self, reply: PathBuf, result: Result<String, String>) {
@@ -1025,6 +1146,13 @@ impl App {
         }
     }
 
+    /// Answer queued CLI callers at exit so they do not wait for a timeout.
+    fn fail_pending_cli(&mut self) {
+        for item in std::mem::take(&mut self.pending_cli) {
+            self.write_cli_reply(item.reply, Err("Twinkle Lite is closing.".into()));
+        }
+    }
+
     // ---------- Worker events ----------
 
     pub fn drain_worker_events(&mut self) {
@@ -1043,6 +1171,7 @@ impl App {
                 if generation != self.scan_generation {
                     return;
                 }
+                self.scan_seen.push(snapshot.info.id.clone());
                 let display = Display {
                     info: snapshot.info.clone(),
                     brightness: snapshot.brightness,
@@ -1071,14 +1200,25 @@ impl App {
                     settings_ui::refresh_status(self);
                 }
             }
-            Event::ScanFinished { generation } => {
+            Event::ScanFinished {
+                generation,
+                incomplete,
+            } => {
                 if generation != self.scan_generation {
                     return;
                 }
                 self.scanning = false;
                 self.scan_finished_once = true;
+                // A retry keeps the old list while it runs; drop what is gone.
+                let seen = std::mem::take(&mut self.scan_seen);
+                self.displays.retain(|d| seen.contains(&d.info.id));
+                let retrying = incomplete && self.schedule_scan_retry();
                 let mut config_changed = false;
                 for display in &self.displays {
+                    // The stable ID may still turn up in the next attempt.
+                    if retrying && display.info.has_fallback_id() {
+                        continue;
+                    }
                     let entry = self
                         .config
                         .displays
@@ -1105,6 +1245,8 @@ impl App {
                 let had_updates = !done.updates.is_empty();
                 let mut brightness_changed = false;
                 for update in &done.updates {
+                    // Save the value even if a rescan has cleared the list.
+                    brightness_changed |= self.remember_brightness(update);
                     if let Some(display) = self
                         .displays
                         .iter_mut()
@@ -1112,12 +1254,6 @@ impl App {
                     {
                         if let Some(brightness) = update.brightness {
                             display.brightness = brightness;
-                            self.config
-                                .displays
-                                .entry(update.id.clone())
-                                .or_default()
-                                .brightness = Some(brightness);
-                            brightness_changed = true;
                         }
                         if let Some(contrast) = update.contrast {
                             display.contrast = Some(contrast);
@@ -1128,13 +1264,13 @@ impl App {
                     self.schedule_save();
                 }
                 if self.flyout.is_some() {
-                    flyout::on_worker_done(self, had_updates);
+                    flyout::on_worker_done(self, done.source);
                 }
                 // Overlay feedback.
                 let wants_overlay = match done.source {
                     Source::Hotkey => self.config.show_overlay,
                     Source::Cli { overlay, .. } => overlay,
-                    Source::Ui => false,
+                    Source::Ui(_) => false,
                 };
                 let should_report_error = matches!(done.source, Source::Hotkey)
                     || (match done.source {
@@ -1174,6 +1310,38 @@ impl App {
         }
     }
 
+    fn remember_brightness(&mut self, update: &ValueUpdate) -> bool {
+        let Some(brightness) = update.brightness else {
+            return false;
+        };
+        self.config
+            .displays
+            .entry(update.id.clone())
+            .or_default()
+            .brightness = Some(brightness);
+        true
+    }
+
+    /// Record and answer commands the worker finished while the app was exiting.
+    fn finish_worker_events(&mut self) {
+        let events: Vec<Event> = self.worker_rx.try_iter().collect();
+        for event in events {
+            let Event::OpDone(done) = event else {
+                continue;
+            };
+            for update in &done.updates {
+                self.config_dirty |= self.remember_brightness(update);
+            }
+            if let Some(reply) = done.response {
+                let result = match done.error {
+                    Some(error) => Err(error),
+                    None => Ok(String::new()),
+                };
+                self.write_cli_reply(reply.path, result);
+            }
+        }
+    }
+
     fn refresh_theme(&mut self) {
         self.dark = is_dark_mode();
         if self.flyout.is_some() {
@@ -1202,6 +1370,7 @@ impl App {
             WM_TRAYICON => {
                 let event = loword(lparam as usize);
                 match event {
+                    WM_LBUTTONDOWN => self.on_tray_press(),
                     NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => self.toggle_tray_flyout(),
                     WM_CONTEXTMENU | WM_RBUTTONUP => self.show_tray_menu(),
                     _ => {}
@@ -1238,12 +1407,13 @@ impl App {
                         Self::trim_working_set();
                     }
                     TIMER_RESCAN => {
-                        self.rescan_timer = false;
-                        unsafe {
-                            KillTimer(self.hwnd, TIMER_RESCAN);
+                        let retry = self.rescan_is_retry;
+                        self.cancel_rescan();
+                        if retry {
+                            self.start_scan(true);
+                        } else {
+                            self.request_auto_scan();
                         }
-                        let restore = self.config.restore_brightness;
-                        self.request_scan(restore);
                     }
                     TIMER_MONITORS_OFF => {
                         if self.monitors_off_wait_keys
@@ -1314,6 +1484,7 @@ impl App {
         self.unregister_hotkeys();
         self.night_mode.shutdown_restore();
         self.save_config_now();
+        self.fail_pending_cli();
         if self.save_timer {
             unsafe {
                 KillTimer(self.hwnd, TIMER_SAVE);
@@ -1351,6 +1522,8 @@ impl App {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.finish_worker_events();
+        self.save_config_now();
         self.remove_tray_icon();
     }
 }
@@ -1365,6 +1538,10 @@ pub unsafe extern "system" fn host_wndproc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if msg == WM_COPYDATA && !ptr.is_null() && modal_active() {
+        // `App` is in use further up the stack; ask the caller to try again.
+        return cli::COPYDATA_BUSY;
+    }
     if ptr.is_null() || modal_active() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
