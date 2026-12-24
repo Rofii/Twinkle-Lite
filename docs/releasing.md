@@ -7,18 +7,20 @@ Checklist for cutting a public Windows x64 release on
 
 1. Update `version = "X.Y.Z"` in `Cargo.toml` (single source of truth for the
    binary PE `VS_VERSION_INFO`, manifest version, `--Version`, installer
-   metadata, and package manifests).
-2. Run build, unit tests, and the local packaging script:
+   metadata, `--Help`, and package manifests).
+2. Run `cargo check` once without `--locked`. `Cargo.lock` also records the
+   version, so `--locked` commands fail until it is updated. Commit both files.
+3. Run build, unit tests, and the local packaging script:
    ```powershell
    cargo check --locked
    cargo test --locked
    .\scripts\package-release.ps1 -ExpectedVersion X.Y.Z
    ```
-3. With monitors awake, run the end-to-end hardware smoke test:
+4. With monitors awake, run the end-to-end hardware smoke test:
    ```powershell
    .\scripts\smoke-test.ps1
    ```
-4. Verify `dist/` contains:
+5. Verify `dist/` contains:
    - `TwinkleLite-Setup-X.Y.Z-x64.exe`
    - `TwinkleLite-Portable-X.Y.Z-x64.zip`
    - `SHA256SUMS.txt`
@@ -26,7 +28,7 @@ Checklist for cutting a public Windows x64 release on
 
 ## 2. Tag and push
 
-Commit the version bump and push an annotated or lightweight `vX.Y.Z` tag:
+Commit the version bump (`Cargo.toml` and `Cargo.lock`) and push an annotated or lightweight `vX.Y.Z` tag:
 
 ```powershell
 git tag vX.Y.Z
@@ -43,6 +45,11 @@ Pushing `vX.Y.Z` triggers `.github/workflows/release.yml`, which:
   artifact `package-manifests-vX.Y.Z`.
 - Creates a **Draft GitHub Release** attaching the installer `.exe`, portable
   `.zip`, and `SHA256SUMS.txt`.
+
+To rebuild the draft for a tag that is already pushed, run the workflow manually
+and enter the tag. It checks out that tag, whichever branch is selected.
+Actions are pinned to commit SHAs; update the SHA and its version comment
+together.
 
 ## 3. Review and publish
 

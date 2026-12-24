@@ -23,8 +23,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadImageW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, BS_OWNERDRAW, GWLP_USERDATA, HTCLIENT,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SYSCHAR,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED,
@@ -40,8 +41,8 @@ use crate::theme::{
     SettingsPalette,
 };
 use crate::win::{
-    center_on_work_area, dpi_for_window, loword, module_instance, outer_size, rect_contains, scale,
-    wide, work_area,
+    center_on_work_area, loword, module_instance, outer_size, primary_dpi, rect, rect_contains,
+    rect_height, rect_width, scale, wide, work_area, work_area_for_rect,
 };
 
 const SETTINGS_CLASS: &str = "TwinkleLite.Settings";
@@ -109,6 +110,15 @@ const WM_HOTKEY_BEGIN: u32 = WM_APP + 11;
 const DM_GETDEFID: u32 = 0x0400;
 const DC_HASDEFID: isize = 0x534B;
 const DLGC_WANTARROWS: isize = 0x0001;
+const DLGC_WANTMESSAGE: isize = 0x0004;
+const KEY_REPEAT_FLAG: isize = 1 << 30;
+const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+
+// Logical client sizes of the two layouts.
+const CARD_WIDTH: i32 = 532;
+const CARD_GAP: i32 = 10;
+const ONE_COLUMN_SIZE: (i32, i32) = (580, 712);
+const TWO_COLUMN_SIZE: (i32, i32) = (580 + CARD_GAP + CARD_WIDTH, 494);
 const DLGC_WANT_ALL: isize = 0x87; // WANTARROWS | WANTTAB | WANTALLKEYS | WANTCHARS
 
 struct SettingsFonts {
@@ -117,6 +127,77 @@ struct SettingsFonts {
     body: HFONT,
     semibold: HFONT,
     small: HFONT,
+    hotkey: HFONT,
+}
+
+impl SettingsFonts {
+    fn new(dpi: f32) -> Self {
+        let s = dpi / 96.0;
+        Self {
+            title: theme::font_title(s),
+            heading: theme::font_heading(s),
+            body: theme::font_body(s),
+            semibold: theme::font_body_semibold(s),
+            small: theme::font_small(s),
+            hotkey: theme::create_font("Segoe UI", (12.5 * s).round() as i32, 600),
+        }
+    }
+
+    fn delete(&self) {
+        for font in [
+            self.title,
+            self.heading,
+            self.body,
+            self.semibold,
+            self.small,
+            self.hotkey,
+        ] {
+            theme::delete_object(font as _);
+        }
+    }
+}
+
+/// How the window content is arranged and scaled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SettingsFit {
+    two_columns: bool,
+    /// Content DPI; below the monitor DPI only when nothing else fits.
+    dpi: f32,
+}
+
+impl SettingsFit {
+    /// Prefer one column, then two, then the larger of the two shrunk to fit.
+    fn choose(available_w: i32, available_h: i32, dpi: f32) -> Self {
+        let largest = |(w, h): (i32, i32)| {
+            let limit = (available_w as f32 / w as f32).min(available_h as f32 / h as f32) * 96.0;
+            limit.floor().clamp(48.0, dpi.max(48.0))
+        };
+        let one = largest(ONE_COLUMN_SIZE);
+        let two = largest(TWO_COLUMN_SIZE);
+        let two_columns = one < dpi && two > one;
+        Self {
+            two_columns,
+            dpi: if two_columns { two } else { one },
+        }
+    }
+
+    fn for_work_area(work: &RECT, dpi: f32) -> Self {
+        let (frame_w, frame_h) = outer_size(WINDOW_STYLE, 0, 0, dpi);
+        Self::choose(
+            rect_width(work) - frame_w,
+            rect_height(work) - frame_h,
+            dpi,
+        )
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let (w, h) = if self.two_columns {
+            TWO_COLUMN_SIZE
+        } else {
+            ONE_COLUMN_SIZE
+        };
+        (scale(w, self.dpi), scale(h, self.dpi))
+    }
 }
 
 pub struct SettingsState {
@@ -125,6 +206,11 @@ pub struct SettingsState {
     pub status_override: Option<String>,
     pub autostart_enabled: bool,
     fonts: SettingsFonts,
+    fit: SettingsFit,
+    /// DPI of the monitor the window is on.
+    monitor_dpi: f32,
+    moving: bool,
+    refit_after_move: bool,
 }
 
 struct SettingsLayout {
@@ -154,28 +240,45 @@ struct SettingsLayout {
     buttons_top: i32,
 }
 
-fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
+fn compute_layout(w: i32, h: i32, fit: SettingsFit) -> SettingsLayout {
+    let dpi = fit.dpi;
     let margin = scale(24, dpi);
     let padding = scale(18, dpi);
     let card1 = RECT {
         left: margin,
         top: scale(62, dpi),
-        right: w - margin,
+        right: if fit.two_columns {
+            margin + scale(CARD_WIDTH, dpi)
+        } else {
+            w - margin
+        },
         bottom: scale(62, dpi) + scale(200, dpi),
     };
+    let gap = scale(CARD_GAP, dpi);
+    let (card2_left, card2_top) = if fit.two_columns {
+        (card1.right + gap, card1.top)
+    } else {
+        (margin, card1.bottom + gap)
+    };
     let card2 = RECT {
-        left: margin,
-        top: card1.bottom + scale(10, dpi),
+        left: card2_left,
+        top: card2_top,
         right: w - margin,
-        bottom: card1.bottom + scale(10, dpi) + scale(208, dpi),
+        bottom: card2_top + scale(208, dpi),
+    };
+    let card3_top = if fit.two_columns {
+        card1.bottom + gap
+    } else {
+        card2.bottom + gap
     };
     let card3 = RECT {
         left: margin,
-        top: card2.bottom + scale(10, dpi),
-        right: w - margin,
-        bottom: card2.bottom + scale(10, dpi) + scale(116, dpi),
+        top: card3_top,
+        right: card1.right,
+        bottom: card3_top + scale(116, dpi),
     };
     let control_x = card1.left + scale(178, dpi);
+    let night_x = card2.left + scale(178, dpi);
     let control_w = scale(218, dpi);
     let slider_w = scale(234, dpi);
     let row_h = scale(28, dpi);
@@ -225,9 +328,9 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
         bottom: night_toggle_btn.bottom,
     };
     let night_track = RECT {
-        left: control_x,
+        left: night_x,
         top: card2.top + scale(68, dpi),
-        right: control_x + slider_w,
+        right: night_x + slider_w,
         bottom: card2.top + scale(68, dpi) + row_h,
     };
     let night_value = RECT {
@@ -237,21 +340,21 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
         bottom: night_track.bottom,
     };
     let warmer_ctl = RECT {
-        left: control_x,
+        left: night_x,
         top: card2.top + scale(102, dpi),
-        right: control_x + control_w,
+        right: night_x + control_w,
         bottom: card2.top + scale(102, dpi) + row_h,
     };
     let cooler_ctl = RECT {
-        left: control_x,
+        left: night_x,
         top: card2.top + scale(136, dpi),
-        right: control_x + control_w,
+        right: night_x + control_w,
         bottom: card2.top + scale(136, dpi) + row_h,
     };
     let night_toggle_ctl = RECT {
-        left: control_x,
+        left: night_x,
         top: card2.top + scale(170, dpi),
-        right: control_x + control_w,
+        right: night_x + control_w,
         bottom: card2.top + scale(170, dpi) + row_h,
     };
 
@@ -307,30 +410,44 @@ fn compute_layout(w: i32, h: i32, dpi: f32) -> SettingsLayout {
     }
 }
 
+impl SettingsLayout {
+    fn control_rects(&self) -> [(usize, RECT); ALL_CHILD_IDS.len()] {
+        [
+            (ID_STEP_TRACK, self.track),
+            (ID_HOTKEY_BRIGHTEN, self.bright_ctl),
+            (ID_HOTKEY_DIM, self.dim_ctl),
+            (ID_HOTKEY_MONITORS_OFF, self.off_ctl),
+            (ID_NIGHT_MODE_TOGGLE, self.night_toggle_btn),
+            (ID_NIGHT_KELVIN_TRACK, self.night_track),
+            (ID_HOTKEY_WARMER, self.warmer_ctl),
+            (ID_HOTKEY_COOLER, self.cooler_ctl),
+            (ID_HOTKEY_NIGHT_MODE, self.night_toggle_ctl),
+            (ID_RESTORE, self.restore_cb),
+            (ID_OVERLAY, self.overlay_cb),
+            (ID_AUTOSTART, self.autostart_cb),
+            (ID_RESET, self.reset_btn),
+            (ID_CLOSE, self.close_btn),
+        ]
+    }
+}
+
 impl SettingsState {
-    fn new(hwnd: HWND, dpi: f32) -> Self {
-        let s = dpi / 96.0;
+    fn new(hwnd: HWND, fit: SettingsFit, monitor_dpi: f32) -> Self {
         Self {
             hwnd,
             capturing_id: None,
             status_override: None,
             autostart_enabled: autostart::is_enabled(),
-            fonts: SettingsFonts {
-                title: theme::font_title(s),
-                heading: theme::font_heading(s),
-                body: theme::font_body(s),
-                semibold: theme::font_body_semibold(s),
-                small: theme::font_small(s),
-            },
+            fonts: SettingsFonts::new(fit.dpi),
+            fit,
+            monitor_dpi,
+            moving: false,
+            refit_after_move: false,
         }
     }
 
     fn cleanup(&mut self) {
-        theme::delete_object(self.fonts.title as _);
-        theme::delete_object(self.fonts.heading as _);
-        theme::delete_object(self.fonts.body as _);
-        theme::delete_object(self.fonts.semibold as _);
-        theme::delete_object(self.fonts.small as _);
+        self.fonts.delete();
     }
 }
 
@@ -537,13 +654,12 @@ pub fn open_settings(app: &mut App) {
     if app.settings.is_some() {
         return;
     }
-    let dpi = app.dpi;
+    let dpi = primary_dpi();
     let palette = SettingsPalette::for_mode(app.dark);
-    let cw = scale(580, dpi);
-    let ch = scale(712, dpi);
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let (outer_w, outer_h) = outer_size(style, 0, cw, ch);
     let work = work_area();
+    let fit = SettingsFit::for_work_area(&work, dpi);
+    let (cw, ch) = fit.client_size();
+    let (outer_w, outer_h) = outer_size(WINDOW_STYLE, cw, ch, dpi);
     let (x, y) = center_on_work_area(&work, outer_w, outer_h);
     let class_w = wide(SETTINGS_CLASS);
     let title_w = wide("Twinkle Lite Settings");
@@ -553,7 +669,7 @@ pub fn open_settings(app: &mut App) {
             0,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            style,
+            WINDOW_STYLE,
             x,
             y,
             outer_w,
@@ -568,8 +684,8 @@ pub fn open_settings(app: &mut App) {
         return;
     }
     apply_popup_dwm(hwnd, app.dark, palette.border);
-    let state = SettingsState::new(hwnd, dpi);
-    let layout = compute_layout(cw, ch, dpi);
+    let state = SettingsState::new(hwnd, fit, dpi);
+    let layout = compute_layout(cw, ch, fit);
     with_modal(|| unsafe {
         create_slider_control(hwnd, ID_STEP_TRACK, layout.track);
         create_hotkey_control(hwnd, ID_HOTKEY_BRIGHTEN, layout.bright_ctl);
@@ -639,6 +755,72 @@ pub fn open_settings(app: &mut App) {
     app.settings = Some(state);
     present_settings(hwnd);
     invalidate_all_controls(hwnd);
+}
+
+/// Resize the window and rebuild fonts and child positions for a new fit.
+fn apply_fit(app: &mut App, fit: SettingsFit, x: i32, y: i32, size: (i32, i32)) {
+    let Some(state) = app.settings.as_mut() else {
+        return;
+    };
+    let hwnd = state.hwnd;
+    state.fit = fit;
+    let old_fonts = std::mem::replace(&mut state.fonts, SettingsFonts::new(fit.dpi));
+    let body = state.fonts.body;
+    let semibold = state.fonts.semibold;
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    with_modal(|| unsafe {
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, size.0, size.1, flags);
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        let layout = compute_layout(client.right, client.bottom, fit);
+        for (id, r) in layout.control_rects() {
+            let control = GetDlgItem(hwnd, id as i32);
+            if control.is_null() {
+                continue;
+            }
+            let (x, y, w, h) = child_rect(r);
+            SetWindowPos(control, std::ptr::null_mut(), x, y, w, h, flags);
+            let font = if id == ID_CLOSE { semibold } else { body };
+            SendMessageW(control, WM_SETFONT, font as usize, 0);
+        }
+    });
+    old_fonts.delete();
+    invalidate_all_controls(hwnd);
+}
+
+/// Choose the best fit for the monitor under `r` and keep the window on it.
+fn refit_window(app: &mut App, r: RECT) {
+    let Some(dpi) = app.settings.as_ref().map(|state| state.monitor_dpi) else {
+        return;
+    };
+    let work = work_area_for_rect(&r);
+    let fit = SettingsFit::for_work_area(&work, dpi);
+    let (cw, ch) = fit.client_size();
+    let (w, h) = outer_size(WINDOW_STYLE, cw, ch, dpi);
+    let x = r.left.min(work.right - w).max(work.left);
+    let y = r.top.min(work.bottom - h).max(work.top);
+    apply_fit(app, fit, x, y, (w, h));
+}
+
+fn on_dpi_changed(app: &mut App, dpi: f32, suggested: RECT) {
+    let Some(state) = app.settings.as_mut() else {
+        return;
+    };
+    let ratio = dpi / state.monitor_dpi;
+    state.monitor_dpi = dpi;
+    if state.moving {
+        // While dragging, keep the suggested size: another size could move the
+        // window back to the previous monitor. Choose the best fit on release.
+        state.refit_after_move = true;
+        let fit = SettingsFit {
+            dpi: state.fit.dpi * ratio,
+            ..state.fit
+        };
+        let size = (rect_width(&suggested), rect_height(&suggested));
+        apply_fit(app, fit, suggested.left, suggested.top, size);
+    } else {
+        refit_window(app, suggested);
+    }
 }
 
 /// Bring the settings window to the front reliably, even when Twinkle Lite is not
@@ -763,8 +945,8 @@ fn draw_wrapped(
 }
 
 fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
-    let dpi = app.dpi;
-    let layout = compute_layout(w, h, dpi);
+    let dpi = state.fit.dpi;
+    let layout = compute_layout(w, h, state.fit);
     let palette = SettingsPalette::for_mode(app.dark);
 
     fill_rect(
@@ -956,8 +1138,9 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
         true,
     );
 
+    let night_label_x = layout.card2.left + layout.padding;
     let night_kelvin_label = RECT {
-        left: label_x,
+        left: night_label_x,
         top: layout.night_track.top,
         right: layout.night_track.left - scale(8, dpi),
         bottom: layout.night_track.bottom,
@@ -987,7 +1170,7 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     );
 
     let warmer_label = RECT {
-        left: label_x,
+        left: night_label_x,
         top: layout.warmer_ctl.top,
         right: layout.warmer_ctl.left - scale(8, dpi),
         bottom: layout.warmer_ctl.bottom,
@@ -1001,7 +1184,7 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
         false,
     );
     let cooler_label = RECT {
-        left: label_x,
+        left: night_label_x,
         top: layout.cooler_ctl.top,
         right: layout.cooler_ctl.left - scale(8, dpi),
         bottom: layout.cooler_ctl.bottom,
@@ -1015,7 +1198,7 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
         false,
     );
     let night_toggle_label = RECT {
-        left: label_x,
+        left: night_label_x,
         top: layout.night_toggle_ctl.top,
         right: layout.night_toggle_ctl.left - scale(8, dpi),
         bottom: layout.night_toggle_ctl.bottom,
@@ -1048,6 +1231,8 @@ fn draw_settings(app: &App, state: &SettingsState, hdc: HDC, w: i32, h: i32) {
     // Status line (capture errors, night mode errors, and hotkey status).
     let (status_text, danger) = if let Some(override_text) = &state.status_override {
         (override_text.clone(), true)
+    } else if let Some(save_error) = &app.save_error {
+        (format!("Settings are not saved. {save_error}"), true)
     } else if let Some(nm_err) = app.night_mode.settings_error() {
         if app.hotkey_has_failure() {
             (format!("{nm_err}  ·  {}", app.hotkey_status_text()), true)
@@ -1088,7 +1273,7 @@ fn draw_owner_item(app: &App, state: &SettingsState, dis: &DRAWITEMSTRUCT) {
     let r = dis.rcItem;
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
-    let dpi = app.dpi;
+    let dpi = state.fit.dpi;
     let palette = SettingsPalette::for_mode(app.dark);
     let pressed = (dis.itemState & ODS_SELECTED) != 0;
     let focused = (dis.itemState & ODS_FOCUS) != 0;
@@ -1296,11 +1481,12 @@ fn draw_owner_item(app: &App, state: &SettingsState, dis: &DRAWITEMSTRUCT) {
 }
 
 fn draw_hotkey_control(app: &App, ctl: &HotkeyCtl, hwnd: HWND, hdc: HDC, w: i32, h: i32) {
-    let capturing = app
-        .settings
-        .as_ref()
-        .and_then(|state| state.capturing_id)
-        == Some(ctl.id);
+    let Some(state) = app.settings.as_ref() else {
+        return;
+    };
+    let dpi = state.fit.dpi;
+    let font = state.fonts.hotkey;
+    let capturing = state.capturing_id == Some(ctl.id);
     let focused = unsafe { GetFocus() == hwnd };
     let palette = SettingsPalette::for_mode(app.dark);
     fill_rect(
@@ -1319,28 +1505,28 @@ fn draw_hotkey_control(app: &App, ctl: &HotkeyCtl, hwnd: HWND, hdc: HDC, w: i32,
         right: w - 1,
         bottom: h - 1,
     };
-    fill_round_rect(hdc, rect, 6, palette.control_bg);
+    fill_round_rect(hdc, rect, scale(6, dpi), palette.control_bg);
     let line = if capturing || focused {
         palette.accent
     } else {
         palette.border
     };
     let thickness = if capturing || focused { 2 } else { 1 };
-    stroke_round_rect(hdc, rect, 6, line, thickness);
+    stroke_round_rect(hdc, rect, scale(6, dpi), line, thickness);
 
-    let (text, font, muted) = if capturing {
-        ("Press keys...".to_string(), ctl.font, true)
+    let (text, muted) = if capturing {
+        ("Press keys...".to_string(), true)
     } else {
         let hotkey = action_for_control_id(ctl.id).and_then(|action| app.config.hotkey(action));
         match hotkey {
-            Some(hotkey) => (hotkey.display(), ctl.font, false),
-            None => ("Not set".to_string(), ctl.font, true),
+            Some(hotkey) => (hotkey.display(), false),
+            None => ("Not set".to_string(), true),
         }
     };
     let text_rect = RECT {
-        left: 11,
+        left: scale(11, dpi),
         top: 0,
-        right: w - 8,
+        right: w - scale(8, dpi),
         bottom: h,
     };
     draw_text_left_vcenter(
@@ -1355,7 +1541,6 @@ fn draw_hotkey_control(app: &App, ctl: &HotkeyCtl, hwnd: HWND, hdc: HDC, w: i32,
 
 struct HotkeyCtl {
     id: usize,
-    font: HFONT,
 }
 
 fn hotkey_ctl_from_hwnd(hwnd: HWND) -> Option<&'static HotkeyCtl> {
@@ -1365,6 +1550,10 @@ fn hotkey_ctl_from_hwnd(hwnd: HWND) -> Option<&'static HotkeyCtl> {
     } else {
         Some(unsafe { &*ptr })
     }
+}
+
+fn content_dpi(app: &App) -> f32 {
+    app.settings.as_ref().map_or(96.0, |state| state.fit.dpi)
 }
 
 struct SliderCtl {
@@ -1462,7 +1651,7 @@ fn slider_ctl_mut(hwnd: HWND) -> Option<&'static mut SliderCtl> {
 }
 
 fn draw_slider_control(app: &App, ctl: &SliderCtl, hwnd: HWND, hdc: HDC, w: i32, h: i32) {
-    let dpi = app.dpi;
+    let dpi = content_dpi(app);
     let s = dpi / 96.0;
     let palette = SettingsPalette::for_mode(app.dark);
     let focused = unsafe { GetFocus() == hwnd };
@@ -1598,7 +1787,9 @@ fn handle_capture_key(app: &mut App, ctl: &HotkeyCtl, vk: u32) {
         app.end_hotkey_capture(false);
         return;
     }
-    if vk == VK_DELETE as u32 || vk == VK_BACK as u32 {
+    let mods = read_modifiers();
+    // With a modifier these keys are ordinary shortcut keys.
+    if mods == 0 && (vk == VK_DELETE as u32 || vk == VK_BACK as u32) {
         assign_hotkey(app, ctl.id, None);
         return;
     }
@@ -1606,7 +1797,6 @@ fn handle_capture_key(app: &mut App, ctl: &HotkeyCtl, vk: u32) {
         return;
     }
     app.set_status_override(None);
-    let mods = read_modifiers();
     if mods == 0 && !Hotkey::is_allowed_bare_key(vk) {
         app.set_status_override(Some(
             "Add Ctrl, Alt, Shift or Win, or use a function key alone.",
@@ -1800,6 +1990,31 @@ pub unsafe extern "system" fn settings_wndproc(
                 }
                 0
             }
+            WM_DPICHANGED => {
+                if lparam != 0 {
+                    let suggested = *(lparam as *const RECT);
+                    on_dpi_changed(app, loword(wparam) as f32, suggested);
+                }
+                0
+            }
+            WM_ENTERSIZEMOVE => {
+                if let Some(state) = app.settings.as_mut() {
+                    state.moving = true;
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                let refit = app.settings.as_mut().is_some_and(|state| {
+                    state.moving = false;
+                    std::mem::take(&mut state.refit_after_move)
+                });
+                if refit {
+                    let mut r = rect(0, 0, 0, 0);
+                    GetWindowRect(hwnd, &mut r);
+                    refit_window(app, r);
+                }
+                0
+            }
             WM_CLOSE => {
                 app.close_settings();
                 0
@@ -1888,12 +2103,14 @@ pub unsafe extern "system" fn slider_wndproc(
             let x = if x >= 0x8000 { x - 0x10000 } else { x };
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut client);
+            // The shortcut box cannot see its focus loss inside `with_modal`.
+            app.cancel_hotkey_capture();
             ctl.dragging = true;
             with_modal(|| {
                 SetFocus(hwnd);
                 SetCapture(hwnd);
             });
-            let value = ctl.value_from_x(x, client.right, app.dpi);
+            let value = ctl.value_from_x(x, client.right, content_dpi(app));
             ctl.apply_value(app, hwnd, parent, value);
             0
         }
@@ -1903,7 +2120,7 @@ pub unsafe extern "system" fn slider_wndproc(
             if ctl.dragging {
                 let mut client: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut client);
-                let value = ctl.value_from_x(x, client.right, app.dpi);
+                let value = ctl.value_from_x(x, client.right, content_dpi(app));
                 ctl.apply_value(app, hwnd, parent, value);
             } else {
                 let mut invalidate = false;
@@ -2001,20 +2218,14 @@ pub unsafe extern "system" fn hotkey_wndproc(
     if msg == WM_NCCREATE {
         let cs = &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
         let id = cs.lpCreateParams as usize;
-        let dpi = dpi_for_window(hwnd);
-        let s = dpi / 96.0;
-        let boxed = Box::new(HotkeyCtl {
-            id,
-            font: theme::create_font("Segoe UI", (12.5 * s).round() as i32, 600),
-        });
+        let boxed = Box::new(HotkeyCtl { id });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
         return 1;
     }
     if msg == WM_NCDESTROY {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyCtl;
         if !ptr.is_null() {
-            let ctl = Box::from_raw(ptr);
-            theme::delete_object(ctl.font as _);
+            drop(Box::from_raw(ptr));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -2071,6 +2282,9 @@ pub unsafe extern "system" fn hotkey_wndproc(
         WM_GETDLGCODE => {
             if capturing {
                 DLGC_WANT_ALL
+            } else if lparam != 0 && wparam == VK_RETURN as usize {
+                // Take Enter before the dialog code presses the Close button.
+                DLGC_WANTMESSAGE
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2078,7 +2292,10 @@ pub unsafe extern "system" fn hotkey_wndproc(
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u32;
             if capturing {
-                handle_capture_key(app, ctl, vk);
+                // Ignore auto-repeat, such as the Enter that started capture.
+                if lparam & KEY_REPEAT_FLAG == 0 {
+                    handle_capture_key(app, ctl, vk);
+                }
                 return 0;
             }
             if msg == WM_KEYDOWN && (vk == VK_RETURN as u32 || vk == VK_SPACE as u32) {
@@ -2109,5 +2326,52 @@ pub unsafe extern "system" fn hotkey_wndproc(
             }
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_prefers_one_column_then_two_then_shrinks() {
+        let one = SettingsFit::choose(1900, 1000, 96.0);
+        assert_eq!((one.two_columns, one.dpi), (false, 96.0));
+        // 1366x768 at 100% and 1920x1080 at 150%, minus taskbar and title bar.
+        let small = SettingsFit::choose(1350, 681, 96.0);
+        assert_eq!((small.two_columns, small.dpi), (true, 96.0));
+        let scaled = SettingsFit::choose(1900, 960, 144.0);
+        assert_eq!((scaled.two_columns, scaled.dpi), (true, 144.0));
+        // Portrait screens are tall enough for one column.
+        assert!(!SettingsFit::choose(1060, 1850, 144.0).two_columns);
+        for (w, h, dpi) in [(1900, 920, 192.0), (1000, 560, 96.0), (780, 540, 120.0)] {
+            let fit = SettingsFit::choose(w, h, dpi);
+            let (cw, ch) = fit.client_size();
+            assert!(fit.dpi < dpi && cw <= w && ch <= h, "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn controls_stay_inside_both_layouts() {
+        for two_columns in [false, true] {
+            for dpi in [72.0, 96.0, 144.0, 192.0] {
+                let fit = SettingsFit { two_columns, dpi };
+                let (w, h) = fit.client_size();
+                let layout = compute_layout(w, h, fit);
+                let rects = layout.control_rects();
+                for (index, (id, r)) in rects.iter().enumerate() {
+                    assert_eq!(*id, ALL_CHILD_IDS[index]);
+                    assert!(r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h);
+                    for (_, other) in &rects[index + 1..] {
+                        let apart = r.right <= other.left
+                            || other.right <= r.left
+                            || r.bottom <= other.top
+                            || other.bottom <= r.top;
+                        assert!(apart, "overlap at {fit:?}");
+                    }
+                }
+                assert!(layout.status_top < layout.buttons_top);
+            }
+        }
     }
 }

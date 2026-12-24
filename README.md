@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Rust](https://img.shields.io/badge/rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white)
-![Binary size](https://img.shields.io/badge/binary-~388%20KB-2ea44f?style=flat-square)
+![Binary size](https://img.shields.io/badge/binary-~420%20KB-2ea44f?style=flat-square)
 ![Idle memory](https://img.shields.io/badge/idle%20RAM-0.29%20MB%20WS-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
@@ -20,9 +20,9 @@ portable single `.exe`.
 | Working set | **0.29 MB** | 360.28 MB | **>99% less** |
 | Private bytes | **2.73 MB** | 308.95 MB | **>99% less** |
 | Idle CPU | **0.000 s / 30 s** | 0.016 s / 5 s | **0% idle** |
-| Release binary | **~388 KB** | — | Single `.exe` |
+| Release binary | **~420 KB** | — | Single `.exe` |
 
-> `cargo test`: 29/29 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
+> `cargo test`: 35/35 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
 
 ---
 
@@ -45,7 +45,7 @@ portable single `.exe`.
 - **Native light/dark Settings**: follows Windows `AppsUseLightTheme` (including
   dark titlebar and custom-drawn controls) across both the panel and Settings.
   Supports rebinding all 6 shortcuts (`Esc` cancels, `Delete`/`Backspace`
-  clears), `Reset defaults`, and non-crashing inline error reporting.
+  alone clears), `Reset defaults`, and non-crashing inline error reporting.
 - **Per-display persistence**: saves brightness keyed by stable monitor device
   ID and optionally restores it on launch/reconnect.
 - **CLI**: Twinkle Tray-style command-line flags forwarded to the running
@@ -65,7 +65,8 @@ Download the latest release from [GitHub Releases](https://github.com/Rofii/Twin
     `twinkle-lite`), and offers optional **Start with Windows**, Desktop
     shortcut, and CLI `PATH` integration.
   - Cleanly stops any running instance during upgrades/uninstalls (restoring
-    night mode) and removes its startup registry entry on uninstall.
+    night mode). Upgrades keep your current **Start with Windows** choice, and
+    uninstall removes the startup entry of the installed copy.
 - **Portable (`TwinkleLite-Portable-<version>-x64.zip`)**:
   - Extract `twinkle-lite.exe` anywhere and run it directly — no installation
     required.
@@ -145,15 +146,16 @@ Commands forward to the running instance. Flags are case-insensitive and accept
 | --- | --- |
 | `--List` | List detected DDC/CI displays and values |
 | `--MonitorNum=N` | Select display `N` (1-based, left-to-right) |
-| `--MonitorID=TEXT` | Select display by case-insensitive substring of stable ID |
+| `--MonitorID=TEXT` | Select display by case-insensitive substring of stable ID, or by exact device name (e.g. `DISPLAY1`) |
 | `--All` | Select all displays |
 | `--Set=0..100` | Set brightness percent |
 | `--Offset=-30..30` | Adjust brightness by percent offset (outside `-30..30` rejected) |
-| `--VCP=CODE:VALUE` | Raw DDC/CI VCP write (decimal or `0x` hex) |
+| `--VCP=CODE:VALUE` | Raw DDC/CI VCP write (decimal or `0x` hex; code `1..255`, value `0..65535`) |
 | `--Overlay` | Show overlay after changing |
 | `--Panel` | Open brightness panel after changing |
 | `--Show` | Open brightness panel |
 | `--Settings` | Open Settings window |
+| `--Minimized` | Start in the tray without opening a window |
 | `--Quit` | Exit Twinkle Lite |
 | `--Version` | Print version locally |
 | `--Help` | Print help locally |
@@ -169,7 +171,8 @@ twinkle-lite.exe --MonitorNum=1 --VCP=0x12:60
 - **Exit codes**: `0` on success (including `--Help`, `--Version`, and `--Quit`
   when not running); `1` on invalid/out-of-range arguments (including `--Bogus`
   on first launch), unknown/ambiguous monitors, or action commands when not
-  running. Errors go to `stderr`.
+  running, or while its tray menu or a message box is open. Errors go to
+  `stderr`.
 - **PowerShell tip**: because this is a GUI subsystem binary, pipe output (e.g.
   `twinkle-lite.exe --List | Out-String`) to wait for completion and read
   `$LASTEXITCODE`.
@@ -179,9 +182,12 @@ twinkle-lite.exe --MonitorNum=1 --VCP=0x12:60
 ## Settings & Data
 
 - **Config**: `%APPDATA%\Twinkle Lite\settings.ini` (atomic save, tolerant of
-  bad lines, per-display brightness keyed by stable monitor device path)
+  bad lines, per-display brightness keyed by stable monitor device path). If the
+  file could not be read exactly, for example because it was saved as ANSI text,
+  it is copied to `settings.ini.bak` before the next save.
 - **Autostart**: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` →
-  `TwinkleLite`
+  `TwinkleLite`. The option shows as off if the value starts a different copy;
+  turning it on updates the value.
 - **Single-instance mutex**: `Local\TwinkleLite.SingleInstance`
 
 Default `settings.ini`:
@@ -230,8 +236,9 @@ baseline.
 
 ### Functional Verification
 
-- **Unit tests (`cargo test`)**: 29/29 pass — hotkey parsing/formatting &
-  bare-nav rejection, INI round-trip/tolerance/legacy compatibility, DDC
+- **Unit tests (`cargo test`)**: 35/35 pass — hotkey parsing/formatting &
+  bare-nav rejection, INI round-trip/tolerance/encodings/backup/legacy
+  compatibility, autostart command matching, Settings layout fitting, DDC
   percentage scaling, CLI parsing & `--Offset` bounds, night-mode Kelvin
   bounds/rounding, matrix invariants, zero-drift cycles, `set_kelvin`, and
   fake-backend conflict/takeover/external-clear/failed-write/retryable-restore.

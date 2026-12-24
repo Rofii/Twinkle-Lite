@@ -215,7 +215,7 @@ fn main() {
         close_mutex_and_exit(mutex, 1);
     }
 
-    let config = Settings::load();
+    let (config, config_needs_backup) = Settings::load();
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     let worker_handle = worker::spawn_worker(host_hwnd, command_rx, event_tx);
@@ -223,6 +223,7 @@ fn main() {
     let mut app = Box::new(App::new(
         host_hwnd,
         config,
+        config_needs_backup,
         command_tx,
         event_rx,
         worker_handle,
@@ -235,7 +236,7 @@ fn main() {
 
     app.add_tray_icon();
     app.register_hotkeys();
-    app.request_scan(true);
+    app.request_auto_scan();
     if want_show {
         app.open_flyout();
     }

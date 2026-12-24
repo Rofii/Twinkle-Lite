@@ -20,7 +20,7 @@ use crate::theme::{
     self, apply_popup_dwm, create_font, draw_line, draw_text_left_vcenter,
     draw_text_right_vcenter, fill_circle, fill_round_rect, rgb, stroke_round_rect, Palette,
 };
-use crate::win::{module_instance, scale, wide, work_area};
+use crate::win::{module_instance, primary_dpi, scale, wide, work_area};
 
 const OVERLAY_CLASS: &str = "TwinkleLite.Overlay";
 const TIMER_HIDE: usize = 1;
@@ -124,7 +124,7 @@ fn show_content(app: &mut App, content: OverlayContent) {
         return;
     }
 
-    let dpi = app.dpi;
+    let dpi = primary_dpi();
     let width = scale(304, dpi);
     let height = scale(76, dpi);
     let work = work_area();

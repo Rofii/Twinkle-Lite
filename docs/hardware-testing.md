@@ -9,9 +9,10 @@ the user's config and registry.
 - **Restore baseline**: always save and restore brightness and contrast for
   every display you touch. Current baseline is all displays at brightness `30`
   and contrast `70`.
-- **Current monitor layout** (query `--List` first; layout changes can reorder):
-  - `MonitorNum 1` = `\\.\DISPLAY2` (left portrait, `UID4355`)
-  - `MonitorNum 2` = `\\.\DISPLAY1` (primary 2560×1440, `UID4357`)
+- **Current monitor layout** (query `--List` first; layout changes can reorder, and
+  Windows can renumber `DISPLAYn`; the UIDs are stable):
+  - `MonitorNum 1` = `\\.\DISPLAY1` (left portrait, `UID4355`)
+  - `MonitorNum 2` = `\\.\DISPLAY2` (primary 2560×1440, `UID4357`)
   - `MonitorNum 3` = `\\.\DISPLAY5` (right portrait, `UID12355`)
 - **Asleep monitors**: reject DDC calls with `0xC0262583` (decimal `3223725443`,
   `ERROR_GRAPHICS_I2C_ERROR_RECEIVING_DATA`) or error `31`. This is expected
