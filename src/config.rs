@@ -289,6 +289,8 @@ pub struct Settings {
     pub hotkey_dim: Option<Hotkey>,
     pub hotkey_monitors_off: Option<Hotkey>,
     pub night_mode_kelvin: u16,
+    /// Whether the user last left night mode on, so launch can turn it back on.
+    pub night_mode_on: bool,
     pub hotkey_warmer: Option<Hotkey>,
     pub hotkey_cooler: Option<Hotkey>,
     pub hotkey_night_mode: Option<Hotkey>,
@@ -305,6 +307,7 @@ impl Default for Settings {
             hotkey_dim: Some(Hotkey::default_dim()),
             hotkey_monitors_off: None,
             night_mode_kelvin: night_mode::DEFAULT_KELVIN,
+            night_mode_on: false,
             hotkey_warmer: None,
             hotkey_cooler: None,
             hotkey_night_mode: None,
@@ -417,6 +420,10 @@ impl Settings {
             night_mode::normalize_saved_kelvin(self.night_mode_kelvin)
         ));
         out.push_str(&format!(
+            "NightModeOn={}\r\n",
+            if self.night_mode_on { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
             "HotkeyWarmer={}\r\n",
             self.hotkey_warmer.map(|h| h.display()).unwrap_or_default()
         ));
@@ -501,6 +508,9 @@ impl Settings {
                         } else {
                             settings.night_mode_kelvin = night_mode::DEFAULT_KELVIN;
                         }
+                    }
+                    "NightModeOn" => {
+                        settings.night_mode_on = parse_bool(value).unwrap_or(settings.night_mode_on);
                     }
                     "HotkeyWarmer" => match Hotkey::parse(value) {
                         Some(parsed) => settings.hotkey_warmer = parsed,
@@ -875,6 +885,18 @@ ShowOverlay=1
         assert_eq!(s.hotkey_warmer, None);
         assert_eq!(s.hotkey_cooler, None);
         assert_eq!(s.hotkey_night_mode, None);
+    }
+
+    #[test]
+    fn night_mode_on_round_trip_and_reset() {
+        let mut settings = Settings::default();
+        assert!(!settings.night_mode_on);
+        settings.night_mode_on = true;
+        assert!(Settings::from_ini(&settings.to_ini()).night_mode_on);
+        assert!(!Settings::from_ini("[General]\r\nNightModeOn=maybe\r\n").night_mode_on);
+        assert!(!Settings::from_ini("[General]\r\nNightModeKelvin=3500\r\n").night_mode_on);
+        settings.reset_general();
+        assert!(!settings.night_mode_on);
     }
 
     #[test]

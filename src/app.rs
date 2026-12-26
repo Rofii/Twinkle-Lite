@@ -747,13 +747,37 @@ impl App {
     // ---------- Night mode ----------
 
     pub fn toggle_night_mode(&mut self, from_hotkey: bool) {
+        let was_on = self.night_mode.can_turn_off();
         let outcome = self.night_mode.toggle(self.config.night_mode_kelvin);
         self.apply_night_mode_outcome(outcome, from_hotkey);
+        if was_on && !self.night_mode.can_turn_off() {
+            // Also covers a turn-off that found another app's filter in place.
+            self.remember_night_mode(false);
+        }
+    }
+
+    /// Turn night mode back on at launch if the user left it on.
+    pub fn restore_night_mode(&mut self) {
+        if self.config.night_mode_on && !self.night_mode.is_active() {
+            self.toggle_night_mode(false);
+        }
+    }
+
+    /// Record the user's on/off choice. Exit cleanup, a filter cleared by
+    /// Windows and failed changes must not reach this, so the choice survives.
+    fn remember_night_mode(&mut self, on: bool) {
+        if self.config.night_mode_on != on {
+            self.config.night_mode_on = on;
+            self.schedule_save();
+        }
     }
 
     pub fn turn_off_night_mode(&mut self, from_hotkey: bool) {
         let outcome = self.night_mode.turn_off();
         self.apply_night_mode_outcome(outcome, from_hotkey);
+        if !self.night_mode.can_turn_off() {
+            self.remember_night_mode(false);
+        }
     }
 
     pub fn set_night_mode_kelvin(&mut self, kelvin: u16, activate_if_off: bool) {
@@ -779,7 +803,7 @@ impl App {
         let outcome = match action {
             HotkeyAction::Warmer => self.night_mode.warmer(),
             HotkeyAction::Cooler => self.night_mode.cooler(),
-            HotkeyAction::NightModeToggle => self.night_mode.toggle(self.config.night_mode_kelvin),
+            HotkeyAction::NightModeToggle => return self.toggle_night_mode(true),
             _ => return,
         };
         self.apply_night_mode_outcome(outcome, true);
@@ -792,6 +816,7 @@ impl App {
                 kelvin,
                 save_kelvin,
             } => {
+                self.remember_night_mode(true);
                 if save_kelvin && self.config.night_mode_kelvin != kelvin {
                     self.config.night_mode_kelvin = kelvin;
                     self.schedule_save();
@@ -807,6 +832,7 @@ impl App {
                 }
             }
             ActionOutcome::Off => {
+                self.remember_night_mode(false);
                 if self.settings.is_some() {
                     settings_ui::sync_controls(self);
                 }

@@ -42,7 +42,7 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 | Autostart value | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `TwinkleLite` = `"<exe>" --minimized` |
 | CLI IPC | `WM_COPYDATA` to host, magic `0x54574C54` (`TWLT`), reply through a temp reply file |
 | Default step | 10 (valid range 1–25) |
-| Default night mode target | `4000 K` (warm range `2500–6250 K` in `250 K` steps; `6500 K` = off; starts off on launch) |
+| Default night mode target | `4000 K` (warm range `2500–6250 K` in `250 K` steps; `6500 K` = off; last on/off state restored on launch) |
 | Default hotkeys | `Ctrl+Alt+Up` (brighten), `Ctrl+Alt+Down` (dim); unassigned for turn off displays and night mode (`Warmer`, `Cooler`, `Toggle night mode`) |
 
 ## `src/main.rs`
@@ -136,6 +136,10 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 - The worker remembers the brightness it last set per display. These values
   override the saved values in a scan request, so a restore cannot undo a change
   that was queued before the scan.
+- Brightness hotkey presses are combined: after the first, the worker collects
+  more until they pause for `HOTKEY_SETTLE` (100 ms), then writes each display
+  once. Steps clamp individually, and any other command ends the burst and runs
+  after it. Panel and CLI changes are not delayed.
 - No startup VCP capability scan. Brightness/contrast are read when a display
   is opened (contrast is optional). Raw `--VCP` writes re-read hardware values
   for codes `0x10` and `0x12`. Percentage scaling lives in `pct_from_raw` /
@@ -161,7 +165,7 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 ## `src/config.rs`
 
 - INI format: `[General]` (`Step`, `HotkeyBrighten`, `HotkeyDim`,
-  `HotkeyMonitorsOff`, `NightModeKelvin`, `HotkeyWarmer`, `HotkeyCooler`,
+  `HotkeyMonitorsOff`, `NightModeKelvin`, `NightModeOn`, `HotkeyWarmer`, `HotkeyCooler`,
   `HotkeyNightMode`, `RestoreBrightness`, `ShowOverlay`) and
   `[Display: <stable ID>]` (`Brightness`, optional `Name`).
 - `Settings::load` accepts UTF-8 (with or without BOM) and UTF-16 with BOM. Other
@@ -179,7 +183,7 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   `hotkey_id()`, `from_hotkey_id()`, `status_label()`) used with
   `Settings::hotkey()` / `set_hotkey()` across `app.rs` and `settings_ui.rs`.
 - `Settings::reset_general` resets General settings to defaults (including
-  `NightModeKelvin = 4000` and clearing optional hotkeys) while preserving
+  `NightModeKelvin = 4000`, `NightModeOn = 0`, and clearing optional hotkeys) while preserving
   saved per-display preferences. Reset defaults in Settings calls this after
   turning night mode off.
 - `Hotkey` stores Win32 modifier bits and a virtual-key code; display order is
