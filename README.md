@@ -22,7 +22,7 @@ portable single `.exe`.
 | Idle CPU | **0.000 s / 30 s** | 0.016 s / 5 s | **0% idle** |
 | Release binary | **~420 KB** | — | Single `.exe` |
 
-> `cargo test`: 35/35 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
+> `cargo test`: 39/39 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
 
 ---
 
@@ -37,11 +37,12 @@ portable single `.exe`.
   outside closes it.
 - **Global hotkeys & overlay**: defaults to `Ctrl+Alt+Up` (brighten) and
   `Ctrl+Alt+Down` (dim) with configurable step (`1–25`) and an optional
-  on-screen overlay, plus optional `Turn off displays` (`SC_MONITORPOWER`) and
+  on-screen overlay. Rapid presses, such as from a dial, are combined into one
+  change once they pause for 100 ms. Also optional: `Turn off displays` (`SC_MONITORPOWER`) and
   three night-mode shortcuts (all unassigned by default).
 - **Manual desktop-wide night mode**: `2500–6500 K` (`250 K` steps) via the
   Windows Magnification API color matrix — loaded on demand, unloaded when off,
-  and always off on launch.
+  and turned back on at launch if you left it on.
 - **Native light/dark Settings**: follows Windows `AppsUseLightTheme` (including
   dark titlebar and custom-drawn controls) across both the panel and Settings.
   Supports rebinding all 6 shortcuts (`Esc` cancels, `Delete`/`Backspace`
@@ -76,7 +77,7 @@ Download the latest release from [GitHub Releases](https://github.com/Rofii/Twin
 Every release includes `SHA256SUMS.txt`. You can verify a download in PowerShell:
 
 ```powershell
-Get-FileHash .\TwinkleLite-Setup-1.0.1-x64.exe -Algorithm SHA256
+Get-FileHash .\TwinkleLite-Setup-1.0.2-x64.exe -Algorithm SHA256
 ```
 
 > **Windows SmartScreen:** Release binaries are currently unsigned, so Windows
@@ -199,6 +200,7 @@ HotkeyBrighten=Ctrl+Alt+Up
 HotkeyDim=Ctrl+Alt+Down
 HotkeyMonitorsOff=
 NightModeKelvin=4000
+NightModeOn=0
 HotkeyWarmer=
 HotkeyCooler=
 HotkeyNightMode=
@@ -236,10 +238,10 @@ baseline.
 
 ### Functional Verification
 
-- **Unit tests (`cargo test`)**: 35/35 pass — hotkey parsing/formatting &
+- **Unit tests (`cargo test`)**: 39/39 pass — hotkey parsing/formatting &
   bare-nav rejection, INI round-trip/tolerance/encodings/backup/legacy
   compatibility, autostart command matching, Settings layout fitting, DDC
-  percentage scaling, CLI parsing & `--Offset` bounds, night-mode Kelvin
+  percentage scaling, brightness hotkey burst combining, CLI parsing & `--Offset` bounds, night-mode Kelvin
   bounds/rounding, matrix invariants, zero-drift cycles, `set_kelvin`, and
   fake-backend conflict/takeover/external-clear/failed-write/retryable-restore.
 - **Night mode (live Win11 desktop)**: verified `MagInitialize`, get/set color
