@@ -19,7 +19,10 @@ Reference for `src/night_mode.rs` and its integration with `app.rs`,
 - Uses a documented 17-entry `KELVIN_GAIN_TABLE` (`2500–6500 K` in `250 K`
   steps, normalized to `[1.0, 1.0, 1.0]` at `6500 K`).
 - Warm range is `2500–6250 K` (`6500 K` = off); default remembered target is
-  `4000 K`; night mode always starts off on launch.
+  `4000 K`.
+- `NightModeOn` stores the user's last on/off choice (default off), and
+  `App::restore_night_mode` turns night mode back on at launch. Exit cleanup, a
+  filter cleared by Windows, and failed changes leave the saved choice alone.
 - Every 5×5 `MAGCOLOREFFECT` matrix is derived directly from the original
   `baseline` (`matrix_from_baseline`), preserving alpha, black offset, and
   homogeneous coordinate `[4][4]`. Never multiply successive adjustments.

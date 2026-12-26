@@ -236,6 +236,7 @@ fn main() {
 
     app.add_tray_icon();
     app.register_hotkeys();
+    app.restore_night_mode();
     app.request_auto_scan();
     if want_show {
         app.open_flyout();

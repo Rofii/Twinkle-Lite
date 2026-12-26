@@ -4,12 +4,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::monitor::{enumerate_monitor_handles, MonitorHandle, MonitorSnapshot};
 use crate::win::WM_WORKER_EVENT;
+
+/// How long brightness hotkeys must pause before their combined change is
+/// written. Dials and knobs send one hotkey press per detent.
+const HOTKEY_SETTLE: Duration = Duration::from_millis(100);
 
 pub const HOTKEY_BRIGHTEN_ID: i32 = 1;
 pub const HOTKEY_DIM_ID: i32 = 2;
@@ -116,6 +121,38 @@ pub fn spawn_worker(
         .expect("spawn DDC worker thread")
 }
 
+/// Collect the brightness hotkey presses that follow `first` until they pause
+/// for `settle`. Any other command ends the burst early and is returned so it
+/// still runs after the presses that preceded it.
+fn collect_hotkey_burst(
+    rx: &Receiver<Command>,
+    first: i32,
+    settle: Duration,
+) -> (Vec<i32>, Option<Command>) {
+    let mut deltas = vec![first];
+    loop {
+        match rx.recv_timeout(settle) {
+            Ok(Command::AdjustBrightness {
+                ids: None,
+                delta,
+                source: Source::Hotkey,
+                response: None,
+            }) => deltas.push(delta),
+            Ok(other) => return (deltas, Some(other)),
+            // On disconnect, the caller's next `recv` ends the worker.
+            Err(_) => return (deltas, None),
+        }
+    }
+}
+
+/// Apply each step in turn, so steps past 0 or 100 are ignored just as they
+/// would be if every press were written separately.
+fn apply_steps(brightness: u8, deltas: &[i32]) -> u8 {
+    deltas.iter().fold(brightness, |value, delta| {
+        (value as i32 + delta).clamp(0, 100) as u8
+    })
+}
+
 fn run_worker(hwnd: HWND, rx: Receiver<Command>, event_tx: Sender<Event>) {
     let mut worker = Worker {
         hwnd,
@@ -123,7 +160,8 @@ fn run_worker(hwnd: HWND, rx: Receiver<Command>, event_tx: Sender<Event>) {
         displays: Vec::new(),
         applied: HashMap::new(),
     };
-    while let Ok(command) = rx.recv() {
+    let mut next = None;
+    while let Some(command) = next.take().or_else(|| rx.recv().ok()) {
         match command {
             Command::Shutdown => break,
             Command::Scan {
@@ -138,11 +176,21 @@ fn run_worker(hwnd: HWND, rx: Receiver<Command>, event_tx: Sender<Event>) {
                 response,
             } => worker.set_brightness(&ids, pct, source, response),
             Command::AdjustBrightness {
+                ids: None,
+                delta,
+                source: Source::Hotkey,
+                response: None,
+            } => {
+                let (deltas, other) = collect_hotkey_burst(&rx, delta, HOTKEY_SETTLE);
+                next = other;
+                worker.adjust_brightness(None, &deltas, Source::Hotkey, None);
+            }
+            Command::AdjustBrightness {
                 ids,
                 delta,
                 source,
                 response,
-            } => worker.adjust_brightness(ids.as_deref(), delta, source, response),
+            } => worker.adjust_brightness(ids.as_deref(), &[delta], source, response),
             Command::SetContrast {
                 ids,
                 pct,
@@ -338,7 +386,7 @@ impl Worker {
     fn adjust_brightness(
         &mut self,
         ids: Option<&[String]>,
-        delta: i32,
+        deltas: &[i32],
         source: Source,
         response: Option<CliReply>,
     ) {
@@ -352,7 +400,7 @@ impl Worker {
         let mut updates = Vec::new();
         let mut succeeded = Vec::new();
         for index in indices {
-            let target = (self.displays[index].brightness as i32 + delta).clamp(0, 100) as u8;
+            let target = apply_steps(self.displays[index].brightness, deltas);
             match self.displays[index].set_brightness_pct(target) {
                 Ok(()) => {
                     self.remember_brightness(index);
@@ -440,5 +488,51 @@ impl Worker {
             }),
         };
         self.finish(updates, overlay, errors, response, source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn press(delta: i32) -> Command {
+        Command::AdjustBrightness {
+            ids: None,
+            delta,
+            source: Source::Hotkey,
+            response: None,
+        }
+    }
+
+    #[test]
+    fn hotkey_burst_is_combined() {
+        let (tx, rx) = channel();
+        for _ in 0..3 {
+            tx.send(press(10)).unwrap();
+        }
+        let (deltas, next) = collect_hotkey_burst(&rx, 10, Duration::from_millis(1));
+        assert_eq!(deltas, [10; 4]);
+        assert!(next.is_none());
+        assert_eq!(apply_steps(10, &deltas), 50);
+    }
+
+    #[test]
+    fn other_command_ends_burst_in_order() {
+        let (tx, rx) = channel();
+        tx.send(press(-5)).unwrap();
+        tx.send(Command::Shutdown).unwrap();
+        tx.send(press(5)).unwrap();
+        let (deltas, next) = collect_hotkey_burst(&rx, 5, Duration::from_secs(5));
+        assert_eq!(deltas, [5, -5]);
+        assert!(matches!(next, Some(Command::Shutdown)));
+        assert!(matches!(rx.try_recv(), Ok(Command::AdjustBrightness { delta: 5, .. })));
+    }
+
+    #[test]
+    fn steps_clamp_individually() {
+        assert_eq!(apply_steps(90, &[10, 10, 10, -10]), 90);
+        assert_eq!(apply_steps(5, &[-10, -10, 10]), 10);
+        assert_eq!(apply_steps(0, &[10; 10]), 100);
     }
 }
