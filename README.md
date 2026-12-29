@@ -77,7 +77,7 @@ Download the latest release from [GitHub Releases](https://github.com/Rofii/Twin
 Every release includes `SHA256SUMS.txt`. You can verify a download in PowerShell:
 
 ```powershell
-Get-FileHash .\TwinkleLite-Setup-1.0.2-x64.exe -Algorithm SHA256
+Get-FileHash .\TwinkleLite-Setup-1.0.3-x64.exe -Algorithm SHA256
 ```
 
 > **Windows SmartScreen:** Release binaries are currently unsigned, so Windows
