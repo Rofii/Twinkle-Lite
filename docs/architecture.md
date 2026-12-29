@@ -23,7 +23,9 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   `PrivilegesRequiredOverridesAllowed=dialog`), always registers `App Paths`
   under `HKA`, and keeps the optional autostart entry in `HKCU` (shared with
   `config::autostart`). On upgrade the autostart task follows the current Run
-  value, not the previous task choice; unticking it, or uninstalling, removes the
+  value and Windows' startup switch, not the previous task choice; ticking it
+  also clears a switched-off `StartupApproved` record, except in a silent install
+  that did not ask for the task; unticking it, or uninstalling, removes the
   value only if it starts the installed copy. The installer gracefully closes any running
   instance via `WM_CLOSE` + Restart Manager before installing or uninstalling.
 
@@ -40,6 +42,7 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
 | Single-instance mutex | `Local\TwinkleLite.SingleInstance` |
 | Config file | `%APPDATA%\Twinkle Lite\settings.ini` |
 | Autostart value | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `TwinkleLite` = `"<exe>" --minimized` |
+| Windows startup switch | `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` → `TwinkleLite` (binary; odd first byte = switched off, missing = on) |
 | CLI IPC | `WM_COPYDATA` to host, magic `0x54574C54` (`TWLT`), reply through a temp reply file |
 | Default step | 10 (valid range 1–25) |
 | Default night mode target | `4000 K` (warm range `2500–6250 K` in `250 K` steps; `6500 K` = off; last on/off state restored on launch) |
@@ -191,6 +194,8 @@ Reference for `main.rs`, `app.rs`, `worker.rs`, `monitor.rs`, `cli.rs`, and
   modifier-only keys and `Esc` are rejected; duplicate bindings are rejected in
   Settings.
 - `autostart` reads/writes the exact `HKCU` Run value using the current
-  executable path. `is_enabled` is true only if the value starts this executable,
-  so a value left by a moved copy shows as off. Handle registry failures with existing `Err` messages and
-  never write the Run value during normal startup.
+  executable path. `is_enabled` is true only if the value starts this executable
+  and Windows' startup switch (`StartupApproved`) is not off, so a value left by a
+  moved copy shows as off. Turning autostart on deletes a switched-off
+  `StartupApproved` record; turning it off leaves that record alone. Handle registry failures with existing `Err` messages and
+  never write either value during normal startup.

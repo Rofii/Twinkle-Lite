@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_SZ, RRF_RT_REG_BINARY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
@@ -26,6 +27,10 @@ use crate::worker::{
 
 pub const CONFIG_FILE: &str = "settings.ini";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Where Windows keeps the on/off switch that Settings > Apps > Startup and
+/// Task Manager show for each Run value. No value here means on.
+const STARTUP_APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const RUN_VALUE: &str = "TwinkleLite";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -617,10 +622,53 @@ pub mod autostart {
         stored.trim().to_lowercase() == expected.to_lowercase()
     }
 
-    /// True only when the Run value starts this executable. A value left by a
-    /// moved or deleted copy counts as off, so enabling it again repairs it.
+    /// Windows marks a startup entry as switched off with an odd first byte.
+    pub(super) fn is_switched_off(approval: &[u8]) -> bool {
+        approval.first().is_some_and(|state| state & 1 == 1)
+    }
+
+    /// True only when the Run value starts this executable and Windows has not
+    /// switched it off. A value left by a moved or deleted copy counts as off,
+    /// so enabling it again repairs it.
     pub fn is_enabled() -> bool {
         stored_command().is_some_and(|command| same_command(&command, &current_command()))
+            && !switched_off_in_windows()
+    }
+
+    fn switched_off_in_windows() -> bool {
+        let key = wide(STARTUP_APPROVED_KEY);
+        let name = wide(RUN_VALUE);
+        // Windows writes 12 bytes: a state and the time it was switched off.
+        let mut buffer = [0u8; 64];
+        let mut size = buffer.len() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_BINARY,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr() as *mut _,
+                &mut size,
+            )
+        };
+        status == 0 && is_switched_off(&buffer[..size as usize])
+    }
+
+    /// Without its own record, Windows treats the startup entry as on.
+    fn clear_windows_switch() -> Result<(), String> {
+        let key = wide(STARTUP_APPROVED_KEY);
+        let name = wide(RUN_VALUE);
+        let status =
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+        if status == 0 || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!(
+                "Windows has Twinkle Lite switched off in Settings > Apps > Startup, and it \
+                 could not be switched back on (error {status})."
+            ))
+        }
     }
 
     fn stored_command() -> Option<String> {
@@ -696,7 +744,11 @@ pub mod autostart {
                 )
             };
             if status == 0 {
-                Ok(())
+                if switched_off_in_windows() {
+                    clear_windows_switch()
+                } else {
+                    Ok(())
+                }
             } else {
                 Err(format!("Could not enable Start with Windows (error {status})."))
             }
@@ -860,6 +912,19 @@ Foo=Bar
             expected
         ));
         assert!(!autostart::same_command("", expected));
+    }
+
+    #[test]
+    fn autostart_reads_the_windows_startup_switch() {
+        // Switched off, as written by Settings and by Task Manager.
+        assert!(autostart::is_switched_off(&[
+            0x01, 0, 0, 0, 0x99, 0x2D, 0x8B, 0xC0, 0x39, 0x93, 0xDD, 0x01
+        ]));
+        assert!(autostart::is_switched_off(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        // Switched on, or no usable record.
+        assert!(!autostart::is_switched_off(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!autostart::is_switched_off(&[0x00]));
+        assert!(!autostart::is_switched_off(&[]));
     }
 
     #[test]

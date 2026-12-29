@@ -22,7 +22,7 @@ portable single `.exe`.
 | Idle CPU | **0.000 s / 30 s** | 0.016 s / 5 s | **0% idle** |
 | Release binary | **~420 KB** | — | Single `.exe` |
 
-> `cargo test`: 39/39 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
+> `cargo test`: 40/40 pass · Release build: 0 warnings · Night mode active: 3.98 MB WS / 3.02 MB private (0% idle CPU)
 
 ---
 
@@ -101,7 +101,9 @@ cargo build --release
   to open the panel or `--Settings` to open Settings.
 - Enable **Start with Windows** in Settings to register
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TwinkleLite` →
-  `"<exe path>" --minimized`.
+  `"<exe path>" --minimized`. The option also follows the switch in Windows
+  **Settings > Apps > Startup**: it shows as off if Windows has Twinkle Lite
+  switched off, and turning it on switches it back on there too.
 
 ---
 
@@ -187,8 +189,10 @@ twinkle-lite.exe --MonitorNum=1 --VCP=0x12:60
   file could not be read exactly, for example because it was saved as ANSI text,
   it is copied to `settings.ini.bak` before the next save.
 - **Autostart**: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` →
-  `TwinkleLite`. The option shows as off if the value starts a different copy;
-  turning it on updates the value.
+  `TwinkleLite`. The option shows as off if the value starts a different copy,
+  or if Windows has the entry switched off under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`;
+  turning it on fixes both.
 - **Single-instance mutex**: `Local\TwinkleLite.SingleInstance`
 
 Default `settings.ini`:
@@ -238,9 +242,9 @@ baseline.
 
 ### Functional Verification
 
-- **Unit tests (`cargo test`)**: 39/39 pass — hotkey parsing/formatting &
+- **Unit tests (`cargo test`)**: 40/40 pass — hotkey parsing/formatting &
   bare-nav rejection, INI round-trip/tolerance/encodings/backup/legacy
-  compatibility, autostart command matching, Settings layout fitting, DDC
+  compatibility, autostart command matching & Windows startup switch, Settings layout fitting, DDC
   percentage scaling, brightness hotkey burst combining, CLI parsing & `--Offset` bounds, night-mode Kelvin
   bounds/rounding, matrix invariants, zero-drift cycles, `set_kelvin`, and
   fake-backend conflict/takeover/external-clear/failed-write/retryable-restore.

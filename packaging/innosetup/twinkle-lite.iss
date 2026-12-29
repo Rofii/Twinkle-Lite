@@ -90,6 +90,8 @@ const
   WM_CLOSE = $0010;
   HOST_WINDOW_CLASS = 'TwinkleLite.Host';
   RUN_KEY = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  { The on/off switch Windows shows in Settings > Apps > Startup and Task Manager. }
+  STARTUP_APPROVED_KEY = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
   RUN_VALUE = 'TwinkleLite';
 
 var
@@ -113,6 +115,15 @@ begin
   Result := Copy(Command, 1, Length(Exe)) = Exe;
 end;
 
+{ True when Windows has the startup entry switched off: an odd first byte. }
+function StartupSwitchedOffInWindows: Boolean;
+var
+  Approval: AnsiString;
+begin
+  Result := RegQueryBinaryValue(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, RUN_VALUE, Approval) and
+    (Length(Approval) > 0) and ((Ord(Approval[1]) and 1) = 1);
+end;
+
 { True when the command line chooses the autostart task itself. }
 function AutostartTaskSetByCommandLine: Boolean;
 begin
@@ -129,7 +140,7 @@ begin
   AutostartTaskSynced := True;
   if (WizardForm.PrevAppDir = '') or AutostartTaskSetByCommandLine then
     Exit;
-  if RunValueStartsAppIn(WizardForm.PrevAppDir) then
+  if RunValueStartsAppIn(WizardForm.PrevAppDir) and not StartupSwitchedOffInWindows then
     WizardSelectTasks('autostart')
   else
     WizardSelectTasks('!autostart');
@@ -294,6 +305,11 @@ begin
     (RunValueStartsAppIn(ExpandConstant('{app}')) or
      RunValueStartsAppIn(WizardForm.PrevAppDir)) then
     RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+  { Switch the entry back on in Windows only when the user chose the task, not
+    when a silent install selected it by default. }
+  if WizardIsTaskSelected('autostart') and StartupSwitchedOffInWindows and
+    ((not WizardSilent) or AutostartTaskSetByCommandLine) then
+    RegDeleteValue(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, RUN_VALUE);
 end;
 
 function InitializeUninstall(): Boolean;
